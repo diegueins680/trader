@@ -1,5 +1,6 @@
 // Run inside the API container. Credentials stay in that container; output is a
 // bounded operational report. The only POST calls Binance's test-order probe.
+// Order journal rows report outcome fields only (no ids, sizes or payloads).
 import { createHash } from "node:crypto";
 import { open, readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
@@ -14,7 +15,11 @@ const safeText = value => {
   for (const secret of secretValues) text = text.split(secret).join("[redacted]");
   return text.replace(/(signature|apiKey|apiSecret|authorization)\s*[=:]\s*[^\s,&]+/gi, "$1=[redacted]").slice(0, 700);
 };
-const safeError = error => ({ name: error?.name ?? "Error", message: safeText(error?.message) });
+// fetch reports transport failures as a bare "fetch failed"; the reason is in error.cause.
+const safeCause = cause => cause == null ? {} : {
+  cause: { name: safeText(cause.name ?? "Error"), code: cause.code == null ? null : safeText(cause.code), message: safeText(cause.message) },
+};
+const safeError = error => ({ name: error?.name ?? "Error", message: safeText(error?.message), ...safeCause(error?.cause) });
 const tenantKey = "binance:" + createHash("sha256").update(env.BINANCE_API_KEY.trim() + ":" + env.BINANCE_API_SECRET.trim()).digest("hex");
 const headers = { authorization: "Bearer " + env.TRADER_API_TOKEN, "x-tenant-key": tenantKey };
 const request = async (route, payload) => {
@@ -27,9 +32,11 @@ const request = async (route, payload) => {
   if (!response.ok) throw Error(`HTTP ${response.status} on ${route}`);
   return response.json();
 };
-const result = { capturedAt: new Date().toISOString(), role: env.TRADER_SERVER_ROLE };
+const result = { capturedAt: new Date().toISOString(), role: env.TRADER_SERVER_ROLE, durationsMs: {} };
 const attempt = async (key, action) => {
+  const startedAt = performance.now();
   try { result[key] = await action(); } catch (error) { result[key] = { error: safeError(error) }; }
+  result.durationsMs[key] = Math.round(performance.now() - startedAt);
 };
 await attempt("health", () => request("/health"));
 await attempt("ready", () => request("/ready"));
@@ -38,7 +45,7 @@ result.configuration = Object.fromEntries([
   "TRADER_OPTIMIZER_ENABLED", "TRADER_OPTIMIZER_EVERY_SEC", "TRADER_OPTIMIZER_TIMEOUT_SEC",
   "TRADER_OPTIMIZER_TRIALS", "TRADER_OPTIMIZER_OBJECTIVE", "TRADER_OPTIMIZER_TRIAL_HEAP_CAP",
   "TRADER_TOP_COMBOS_BACKTEST_ENABLED", "TRADER_TOP_COMBOS_SYNC_EVERY_SEC",
-  "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP", "TRADER_PORTFOLIO_AUTO_GRADUATE_STARTED_AT_MS",
+  "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP", "TRADER_BOT_MAX_GROSS_EXPOSURE", "TRADER_BOT_SYMBOLS", "TRADER_PORTFOLIO_AUTO_GRADUATE_STARTED_AT_MS",
   "TRADER_PORTFOLIO_SELECTOR_ROLLOUT_MODE", "TRADER_PORTFOLIO_AUTO_GRADUATE_MIN_DAILY_OBSERVATIONS",
 ].map(key => [key, env[key] ?? null]));
 await attempt("fleet", async () => {
@@ -54,6 +61,10 @@ await attempt("fleet", async () => {
       activeUuid: bot.performance?.closeTiming?.comboUuid,
       consecutiveOrderErrors: bot.consecutiveOrderErrors, dayTrades: bot.dayTrades,
       action: bot.latestSignal?.action, reason: bot.decisionTrace?.reason,
+      outcome: bot.decisionTrace?.outcome,
+      startedAtMs: bot.startedAtMs, hasOpenTrade: bot.openTrade != null,
+      lastOrder: bot.lastOrder ? { sent: bot.lastOrder.sent, side: bot.lastOrder.side, status: bot.lastOrder.status, filled: (bot.lastOrder.executedQty ?? 0) > 0, message: safeText(bot.lastOrder.message) } : null,
+      stages: (bot.decisionTrace?.stages ?? []).slice(0, 24).map(stage => `${safeText(stage.label).slice(0, 60)}=${safeText(stage.status).slice(0, 30)}`),
     })),
   };
 });
@@ -79,7 +90,24 @@ await attempt("leaderboard", async () => {
   return {
     count: combos.length, tiers, generatedAtMs: board.generatedAtMs,
     newest: combos.slice().sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, 4).map(row),
-    pins: pins.filter(Boolean).map((uuid, i) => { const combo = combos.find(x => x.uuid === uuid); return { symbol: combo?.params?.binanceSymbol ?? combo?.params?.symbol ?? (env.TRADER_SERVER_ROLE === "trading" ? symbols[i] : null), uuid, present: !!combo, processing: combo?.processing }; }),
+    pins: pins.filter(Boolean).map((uuid, i) => { const combo = combos.find(x => x.uuid === uuid); return { symbol: combo?.params?.binanceSymbol ?? combo?.params?.symbol ?? (env.TRADER_SERVER_ROLE === "trading" ? symbols[i] : null), uuid, present: !!combo, processing: combo?.processing, backtest: combo ? { interval: combo.params?.interval, bars: combo.params?.bars, openThreshold: combo.openThreshold ?? combo.params?.openThreshold, tradeCount: combo.metrics?.tradeCount, roundTrips: combo.metrics?.roundTrips, positionChanges: combo.metrics?.positionChanges, exposure: combo.metrics?.exposure, avgHoldingPeriods: combo.metrics?.avgHoldingPeriods, orderQuoteFraction: combo.params?.orderQuoteFraction ?? null, maxPositionSize: combo.params?.maxPositionSize ?? null, minPositionSize: combo.params?.minPositionSize ?? null, confidenceSizing: combo.params?.confidenceSizing ?? null } : null }; }),
+    // Backtest activity for the best strict deployable candidates of every symbol,
+    // so pin reviews can compare expected trade frequency, not only score.
+    candidates: Object.entries(combos.reduce((bySymbol, combo) => {
+      const symbol = combo.params?.binanceSymbol ?? combo.params?.symbol;
+      if (symbol && combo.processing?.tier === "deployable" && !combo.processing?.relaxed) (bySymbol[symbol] ??= []).push(combo);
+      return bySymbol;
+    }, {})).sort(([a], [b]) => a.localeCompare(b)).map(([symbol, list]) => ({
+      symbol, strictCount: list.length,
+      top: list.sort((a, b) => (b.processing?.validatedScore ?? 0) - (a.processing?.validatedScore ?? 0)).slice(0, 3).map(combo => ({
+        uuid: combo.uuid, createdAtMs: combo.createdAtMs, method: combo.params?.method, interval: combo.params?.interval,
+        bars: combo.params?.bars, validatedScore: combo.processing?.validatedScore, bucket: combo.processing?.mapEliteBucket,
+        finalEquity: combo.finalEquity, openThreshold: combo.openThreshold ?? combo.params?.openThreshold,
+        tradeCount: combo.metrics?.tradeCount, roundTrips: combo.metrics?.roundTrips, exposure: combo.metrics?.exposure,
+        avgHoldingPeriods: combo.metrics?.avgHoldingPeriods, maxDrawdown: combo.metrics?.maxDrawdown,
+        maxPositionSize: combo.params?.maxPositionSize ?? null, minPositionSize: combo.params?.minPositionSize ?? null,
+      })),
+    })),
     replacements: missing.map(symbol => ({ symbol, strict: combos.filter(combo => (combo.params?.binanceSymbol ?? combo.params?.symbol) === symbol && combo.processing?.tier === "deployable" && !combo.processing?.relaxed).slice(0, 5).map(row) })),
   };
 });
@@ -109,6 +137,19 @@ await attempt("journal", async () => {
         let event; try { event = JSON.parse(line); } catch { continue; }
         const type = event.type ?? event.kind ?? "unknown";
         counts[type] = (counts[type] ?? 0) + 1;
+        if (type === "bot.order") {
+          // Outcome fields only: no order ids, quantities or raw exchange payloads.
+          const order = event.event?.order ?? {};
+          const risk = order.marketRisk;
+          const outcome = item => ({ sent: item.sent, mode: item.mode, side: item.side, status: item.status, reduceOnly: item.reduceOnly, filled: (item.executedQty ?? 0) > 0, message: safeText(item.message) });
+          rows.push({
+            type, atMs: event.atMs, symbol: event.symbol, market: event.market, partial: event.partial === true,
+            opSide: event.event?.opSide, ...outcome(order),
+            precedingClose: order.precedingClose ? outcome(order.precedingClose) : null,
+            marketRisk: risk ? { allowed: risk.allowed, admissionOutcome: risk.admissionOutcome, reasons: (risk.reasons ?? []).slice(0, 8).map(safeText), edgeBps: risk.edgeBps, spreadBps: risk.spreadBps, impactBps: risk.impactBps, markBasisBps: risk.markBasisBps } : null,
+          });
+          continue;
+        }
         if (!/optimizer|graduat|sync.*(fail|error)|autostart.*(fail|error)/i.test(type)) continue;
         const selected = Object.fromEntries(Object.entries(event).filter(([key, value]) => /^(type|atMs|symbol|count|admittedCount|newestCreatedAtMs|boardCount|beforeCount|afterCount|trials|durationMs|elapsedMs|exitCode|reason|summary|error|message|phase|status|objective)$/.test(key) && ["string", "number", "boolean"].includes(typeof value)).map(([key, value]) => [key, typeof value === "string" ? safeText(value) : value]));
         rows.push(selected);
@@ -139,5 +180,12 @@ await attempt("memory", async () => {
     return [name, Number(count)];
   }));
   return { currentBytes: current, limitBytes: limit === "max" ? null : Number(limit), events };
+});
+// GHC heap gauges from /metrics (empty when the binary runs without +RTS -T).
+await attempt("ghcHeap", async () => {
+  const response = await fetch("http://127.0.0.1:8080/metrics", { headers, signal: AbortSignal.timeout(30000) });
+  if (!response.ok) throw Error(`HTTP ${response.status} on /metrics`);
+  const text = await response.text();
+  return Object.fromEntries(text.split("\n").map(line => line.match(/^trader_ghc_([a-z_]+) (\d+)$/)).filter(Boolean).map(m => [m[1], Number(m[2])]));
 });
 console.log(JSON.stringify(result));

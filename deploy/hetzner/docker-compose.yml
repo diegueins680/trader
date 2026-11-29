@@ -27,7 +27,10 @@ services:
       - /bin/sh
       - -ec
       - |
-        set -- trader-hs --serve --port 8080 --platform binance --futures --trade-log .tmp/trader/live_trades.ndjson
+        # +RTS -T: collect GHC heap statistics for the /metrics heap gauges.
+        # --disable-delayed-os-memory-return: give freed heap back to the OS
+        # immediately, so resident memory tracks real use after startup peaks.
+        set -- trader-hs +RTS -T --disable-delayed-os-memory-return -RTS --serve --port 8080 --platform binance --futures --trade-log .tmp/trader/live_trades.ndjson
         case "$${TRADER_BINANCE_LIVE:-false}" in
           true|TRUE|1) set -- "$$@" --binance-live ;;
           false|FALSE|0|"") ;;
@@ -73,6 +76,7 @@ services:
       TRADER_BOT_START_OPEN_THRESHOLD: ${TRADER_BOT_START_OPEN_THRESHOLD:-}
       TRADER_BOT_START_CLOSE_THRESHOLD: ${TRADER_BOT_START_CLOSE_THRESHOLD:-}
       TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP: ${TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP:-}
+      TRADER_BOT_MAX_GROSS_EXPOSURE: ${TRADER_BOT_MAX_GROSS_EXPOSURE:-}
       TRADER_BOT_START_ADOPTION_RELAX_GATES: ${TRADER_BOT_START_ADOPTION_RELAX_GATES:-}
       TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT: ${TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT:-}
       TRADER_BOT_START_TOP_COMBO_ADOPTION: ${TRADER_BOT_START_TOP_COMBO_ADOPTION:-}

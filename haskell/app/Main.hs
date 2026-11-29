@@ -261,6 +261,7 @@ import Trader.BotStartSemantics (
     capAdoptedMinPositionSize,
     capBotStartSymbolsPreservingOrphans,
     comboMinEdgeMeetsAdoptionFloorWithConfig,
+    comboOpenThresholdWithinAdoptionCeiling,
     comboTradeCountMeetsAdoptionFloorWithConfig,
     comboWalkForwardSharpeMeetsAdoptionFloorWithConfig,
     comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig,
@@ -274,6 +275,7 @@ import Trader.BotStartSemantics (
     shouldPreserveProvidedComboOnActiveAdopt,
     shouldResolveOriginComboOnAutoStart,
     throttleBotStartSymbolsPreservingOrphans,
+    tightenExposureLimit,
  )
 import Trader.CapitalPreservation (
     CapitalPreservationConfig (..),
@@ -997,6 +999,7 @@ main = do
     case runtimeValidation of
         Left e -> die (e ++ "\n\nRun with --help for usage.")
         Right () -> pure ()
+    args'' <- applyBacktestCostMultiplier <$> adoptComboFromFileIfRequested args'
     if argOpsBackfillCommits args'
         then runOpsBackfillCommits
         else
@@ -1008,15 +1011,15 @@ main = do
                         if argServe args'
                             then runRestApi args' mWebhook
                             else do
-                                (series, mBinanceEnv) <- loadPrices Nothing args'
+                                (series, mBinanceEnv) <- loadPrices Nothing args''
                                 let prices = psClose series
-                                ensureMinPriceRows args' 2 prices
+                                ensureMinPriceRows args'' 2 prices
 
-                                let lookback = argLookback args'
-                                ensureLookbackRows args' lookback prices
-                                if argTradeOnly args'
-                                    then runTradeOnly mWebhook args' lookback series mBinanceEnv
-                                    else runBacktestPipeline mWebhook args' lookback series mBinanceEnv
+                                let lookback = argLookback args''
+                                ensureLookbackRows args'' lookback prices
+                                if argTradeOnly args''
+                                    then runTradeOnly mWebhook args'' lookback series mBinanceEnv
+                                    else runBacktestPipeline mWebhook args'' lookback series mBinanceEnv
                     case (r :: Either SomeException ()) of
                         Left ex -> do
                             let (_, msg) = exceptionToHttp ex
@@ -9606,9 +9609,13 @@ selectCompatibleTopComboArgs now limits sym args req export =
 selectCompatibleExistingTopCombo :: ApiComputeLimits -> String -> Args -> AdoptRequirement -> TopCombosExport -> Maybe (TopCombo, Args, Maybe Text)
 selectCompatibleExistingTopCombo limits sym args req export = pick matchingCombos
   where
-    matchingCombos = filter (topComboMatchesSymbol sym Nothing) (tceCombos export)
+    symbolCombos = filter (topComboMatchesSymbol sym Nothing) (tceCombos export)
+    -- Stale/incomplete evidence may be relaxed here, but the open-threshold
+    -- ceiling may not (see 'topComboLiveAdoptionEligible'). Family quarantine
+    -- still counts the live evidence of the combos the ceiling removes.
+    matchingCombos = filter (comboOpenThresholdWithinAdoptionCeiling . tcOpenThreshold) symbolCombos
     pick candidates =
-        case bestTopComboFromList candidates of
+        case bestTopComboFromListWithEvidence symbolCombos candidates of
             Nothing -> Nothing
             Just combo ->
                 let rest = filter ((/= topComboUuid combo) . topComboUuid) candidates
@@ -10705,7 +10712,7 @@ botStartWorker mOps metrics mJournal mWebhook mBotStateDir topCombosStore limits
                             argsFinal
                             settings
                             nowStart
-                    initBotState (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) sym
+                    initBotState (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) (recordBotStartupOrders mOps metrics mJournal mWebhook) sym
     r <- trySync (doStart args) :: IO (Either SomeException BotState)
     case r of
         Left ex -> do
@@ -11531,8 +11538,8 @@ botGetStateFor ctrl tenantKey symRaw = do
         Just (BotRunning rt) -> Just <$> readMVar (brStateVar rt)
         _ -> pure Nothing
 
-initBotState :: DrainController -> Maybe FilePath -> Maybe OpsStore -> TenantKey -> Args -> BotSettings -> Maybe Text -> Maybe Text -> Maybe PortfolioCapitalPreservationReport -> String -> IO BotState
-initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp mStartupPortfolioCapitalPreservation sym = do
+initBotState :: DrainController -> Maybe FilePath -> Maybe OpsStore -> TenantKey -> Args -> BotSettings -> Maybe Text -> Maybe Text -> Maybe PortfolioCapitalPreservationReport -> (BotState -> IO ()) -> String -> IO BotState
+initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp mStartupPortfolioCapitalPreservation recordStartupOrders sym = do
     let lookback = argLookback args
     now <- getTimestampMs
     env <- makeBinanceEnv mOps args
@@ -12227,9 +12234,75 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
                 , botBuildCommit = Nothing
                 }
 
+    -- Record before any post-operation optimization replaces the arguments and
+    -- signal that actually placed the startup order.
+    recordStartupOrders st0
     if wantSwitch && appliedSwitch && desiredPos /= 0
         then botOptimizeAfterOperation st0
         else pure st0
+
+{- | A startup switch order is placed inside 'initBotState', outside the candle
+loop that records ordinary orders. Record it the same way, so the journal,
+operation history, order metrics, webhook and position origin cover every
+order a live worker sends. The state from 'initBotState' holds only the
+startup order event, if any. A recording failure is logged and must not stop
+a worker that may already hold a live position from entering its loop.
+-}
+recordBotStartupOrders :: Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> BotState -> IO ()
+recordBotStartupOrders mOps metrics mJournal mWebhook st =
+    forM_ (botOrders st) $ \orderEv -> do
+        let args = botArgs st
+            order = boeOrder orderEv
+            sym = botSymbol st
+            market = marketCode (argBinanceMarket args)
+            position = vectorLastOr 0 (botPositions st)
+            switchApplied = not (null (botOps st))
+            orderId = orderIdFromOrderResult order
+        recorded <-
+            trySync $ do
+                metricsRecordOrder metrics order
+                journalWriteMaybe
+                    mJournal
+                    ( object
+                        [ "type" .= ("bot.order" :: String)
+                        , "atMs" .= boeAtMs orderEv
+                        , "symbol" .= sym
+                        , "market" .= market
+                        , "event" .= orderEv
+                        , "startup" .= True
+                        ]
+                    )
+                opsAppendMaybe
+                    mOps
+                    (Just (botTenantKey st))
+                    "bot.order"
+                    Nothing
+                    (Just (argsPublicJson args))
+                    ( Just
+                        ( object
+                            [ "symbol" .= sym
+                            , "market" .= market
+                            , "interval" .= argInterval args
+                            , "event" .= orderEv
+                            , "signal" .= botLatestSignal st
+                            , "position" .= position
+                            , "originIp" .= botTradeOriginIp st
+                            , "resultingOpenTrade" .= fmap botOpenTradeJson (botOpenTrade st)
+                            , "sessionStartedAtMs" .= botStartedAtMs st
+                            , "startup" .= True
+                            ]
+                        )
+                    )
+                    (Just (vectorLastOr 1.0 (botEquityCurve st)))
+                    (activeBotComboUuid st)
+                    (Just (T.pack sym))
+                    orderId
+                when (shouldPersistPositionOriginOnSwitch (bsTradeEnabled (botSettings st)) (argBinanceLive args) switchApplied (aorSent order)) $
+                    persistPositionOriginMaybe mOps (botTenantKey st) args sym position (botComboUuid st) orderId (boeAtMs orderEv)
+                webhookNotifyMaybe mWebhook (webhookEventBotOrder args sym (boeOpSide orderEv) (boePrice orderEv) order)
+        case recorded of
+            Right () -> pure ()
+            Left ex -> hPutStrLn stderr ("WARN: bot/" ++ sym ++ " startup order recording failed: " ++ show (ex :: SomeException))
 
 botOptimizeAfterOperation :: BotState -> IO BotState
 botOptimizeAfterOperation st = do
@@ -12849,7 +12922,8 @@ parseTopComboToArgs base combo = do
         costAwareEdge = pickBool "costAwareEdge" (argCostAwareEdge base)
         trendLookback = max 0 (pickI "trendLookback" (argTrendLookback base))
         maxPositionSize = max 0 (pickD "maxPositionSize" (argMaxPositionSize base))
-        maxGrossExposure = pickMaybeMaybeDbl "maxGrossExposure" (argMaxGrossExposure base)
+        -- A fleet ceiling on the base args can be tightened by a combo, never loosened or cleared.
+        maxGrossExposure = tightenExposureLimit (argMaxGrossExposure base) (pickMaybeMaybeDbl "maxGrossExposure" (argMaxGrossExposure base))
         maxNetExposure = pickMaybeMaybeDbl "maxNetExposure" (argMaxNetExposure base)
         maxExposurePerBase = pickMaybeMaybeDbl "maxExposurePerBase" (argMaxExposurePerBase base)
 
@@ -13392,7 +13466,8 @@ botOptimizerLoop mOps _metrics mJournal topCombosStore stVar stopSig pending = d
                                 adoptionEvidenceConfig = effectiveAdoptionEvidenceConfigFromArgs now (botArgs st) matchingCombos
                                 bestCombo =
                                     if allowStaleIncomplete
-                                        then bestTopComboForSymbol sym (Just interval) export
+                                        then -- stale/incomplete evidence is relaxed; the open-threshold ceiling is not
+                                            bestTopComboFromListWithEvidence matchingCombos (filter (comboOpenThresholdWithinAdoptionCeiling . tcOpenThreshold) matchingCombos)
                                         else bestLiveTopComboForSymbol now adoptionEvidenceConfig sym (Just interval) export
                             case bestCombo of
                                 Nothing -> recordError "bot.combo.sync_failed" "No fresh deployable top combo for symbol+interval." (botTenantKey st) sym interval (botComboUuid st)
@@ -16654,6 +16729,7 @@ applyBotStartupEnvPreset args = do
     openThresholdRaw <- lookupTrimmedEnv "TRADER_BOT_START_OPEN_THRESHOLD"
     closeThresholdRaw <- lookupTrimmedEnv "TRADER_BOT_START_CLOSE_THRESHOLD"
     adoptionMaxPositionSizeCapRaw <- lookupTrimmedEnv "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP"
+    maxGrossExposureRaw <- lookupTrimmedEnv "TRADER_BOT_MAX_GROSS_EXPOSURE"
     adoptionRelaxGatesRaw <- lookupTrimmedEnv "TRADER_BOT_START_ADOPTION_RELAX_GATES"
     adoptionRelaxTargetCountRaw <- lookupTrimmedEnv "TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT"
     executionMakerFirstRaw <- lookupTrimmedEnv "TRADER_EXECUTION_MAKER_FIRST"
@@ -16682,6 +16758,7 @@ applyBotStartupEnvPreset args = do
     mOpenThreshold <- readBotStartupThresholdEnv "TRADER_BOT_START_OPEN_THRESHOLD" openThresholdRaw
     mCloseThreshold <- readBotStartupThresholdEnv "TRADER_BOT_START_CLOSE_THRESHOLD" closeThresholdRaw
     mAdoptionMaxPositionSizeCap <- readBotStartupThresholdEnv "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP" adoptionMaxPositionSizeCapRaw
+    mMaxGrossExposure <- readBotStartupNonNegativeDoubleEnv "TRADER_BOT_MAX_GROSS_EXPOSURE" maxGrossExposureRaw
     mAdoptionRelaxGates <- readBotStartupBoolEnv "TRADER_BOT_START_ADOPTION_RELAX_GATES" adoptionRelaxGatesRaw
     mAdoptionRelaxTargetCount <- readBotStartupPositiveIntEnv "TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT" adoptionRelaxTargetCountRaw
     mExecutionMakerFirst <- readBotStartupBoolEnv "TRADER_EXECUTION_MAKER_FIRST" executionMakerFirstRaw
@@ -16706,6 +16783,7 @@ applyBotStartupEnvPreset args = do
                 , openThresholdRaw
                 , closeThresholdRaw
                 , adoptionMaxPositionSizeCapRaw
+                , maxGrossExposureRaw
                 , adoptionRelaxGatesRaw
                 , adoptionRelaxTargetCountRaw
                 , executionMakerFirstRaw
@@ -16724,6 +16802,10 @@ applyBotStartupEnvPreset args = do
                 , argOpenThreshold = openThreshold
                 , argCloseThreshold = closeThreshold
                 , argAdoptionMaxPositionSizeCap = fromMaybe (argAdoptionMaxPositionSizeCap args) mAdoptionMaxPositionSizeCap
+                , argMaxGrossExposure =
+                    case mMaxGrossExposure of
+                        Nothing -> argMaxGrossExposure args
+                        Just _ -> tightenExposureLimit mMaxGrossExposure (argMaxGrossExposure args)
                 , argAdoptionRelaxGates = fromMaybe (argAdoptionRelaxGates args) mAdoptionRelaxGates
                 , argAdoptionRelaxTargetCount = fromMaybe (argAdoptionRelaxTargetCount args) mAdoptionRelaxTargetCount
                 , argExecutionMakerFirst = fromMaybe (argExecutionMakerFirst args) mExecutionMakerFirst
@@ -21370,6 +21452,9 @@ topComboLiveAdoptionEligible now adoptionEvidenceConfig combo =
         && not (topComboTradeCountBelowFloorWithConfig adoptionEvidenceConfig combo)
         && not (topComboWalkForwardSharpeBelowFloorWithConfig adoptionEvidenceConfig combo)
         && not (topComboWalkForwardSharpeStdAboveCeilingWithConfig adoptionEvidenceConfig combo)
+        -- Not relaxable: explicit deployable overrides start through
+        -- 'topCombosDeployableOverrideTargets', which does not consult this gate.
+        && comboOpenThresholdWithinAdoptionCeiling (tcOpenThreshold combo)
 
 topComboPortfolioCandidate :: PortfolioSelectorConfig -> TopCombo -> Maybe PortfolioCandidate
 topComboPortfolioCandidate selectorConfig combo = do
@@ -21841,6 +21926,8 @@ topComboHasRelaxableEvidence now combo =
         && isJust (topComboMetricInt "tradeCount" combo)
         && isJust (topComboWalkForwardSharpeMean combo)
         && isJust (topComboWalkForwardSharpeStd combo)
+        -- The open-threshold ceiling is never relaxed, so an above-ceiling combo must not take a relaxation slot.
+        && comboOpenThresholdWithinAdoptionCeiling (tcOpenThreshold combo)
 
 topComboPortfolioPnlScore :: TopCombo -> Double
 topComboPortfolioPnlScore combo =
@@ -21975,32 +22062,32 @@ quarantinedFamilyKeys combos =
             [k | (k, statsList) <- M.toList grouped, liveStatsFamilyQuarantined statsList]
 
 bestTopComboFromList :: [TopCombo] -> Maybe TopCombo
-bestTopComboFromList combos =
-    let badFamilies = quarantinedFamilyKeys combos
+bestTopComboFromList combos = bestTopComboFromListWithEvidence combos combos
+
+{- | Pick the best of @candidates@ while computing family quarantine from
+@evidence@. Callers that filter candidates by a gate unrelated to live
+losses pass the unfiltered matches as evidence, so a removed combo's live
+losses still count toward its family's quarantine.
+-}
+bestTopComboFromListWithEvidence :: [TopCombo] -> [TopCombo] -> Maybe TopCombo
+bestTopComboFromListWithEvidence evidence candidates =
+    let badFamilies = quarantinedFamilyKeys evidence
         quarantined combo =
             topComboLiveQuarantined combo
                 || maybe False (`Set.member` badFamilies) (topComboFamilyKey combo)
-     in case sortOn topComboTradePriorityKey (filter (not . quarantined) combos) of
+     in case sortOn topComboTradePriorityKey (filter (not . quarantined) candidates) of
             [] -> Nothing
             (c : _) -> Just c
 
 bestTopCombo :: TopCombosExport -> Maybe TopCombo
 bestTopCombo export = bestTopComboFromList (tceCombos export)
 
-bestTopComboForSymbol :: String -> Maybe String -> TopCombosExport -> Maybe TopCombo
-bestTopComboForSymbol symRaw mInterval export =
-    bestTopComboFromList (filter (topComboMatchesSymbol symRaw mInterval) (tceCombos export))
-
 bestLiveTopComboForSymbol :: Int64 -> AdoptionEvidenceConfig -> String -> Maybe String -> TopCombosExport -> Maybe TopCombo
 bestLiveTopComboForSymbol now adoptionEvidenceConfig symRaw mInterval export =
-    bestTopComboFromList
-        ( filter
-            ( \combo ->
-                topComboMatchesSymbol symRaw mInterval combo
-                    && topComboLiveAdoptionEligible now adoptionEvidenceConfig combo
-            )
-            (tceCombos export)
-        )
+    -- Family quarantine counts every match, including those the adoption gates remove.
+    bestTopComboFromListWithEvidence matchingCombos (filter (topComboLiveAdoptionEligible now adoptionEvidenceConfig) matchingCombos)
+  where
+    matchingCombos = filter (topComboMatchesSymbol symRaw mInterval) (tceCombos export)
 
 hasFreshDeployableTopComboForSymbolInterval :: Maybe OpsStore -> TopCombosStore -> Args -> String -> String -> IO Bool
 hasFreshDeployableTopComboForSymbolInterval mOps topCombosStore args sym interval = do
@@ -22051,6 +22138,58 @@ applyTopComboForStart base combo = do
                 , argMinPositionSize = capAdoptedMinPositionSize adoptedMaxPositionSize (argMinPositionSize args2)
                 }
     pure (normalizeBarsForLookback args3)
+
+{- | CLI-only: replay one stored combo exactly as live bot adoption applies it
+('applyTopComboForStart': venue cost floors, adoption position caps), so an
+offline backtest evaluates the same configuration a live bot would trade.
+Market data still comes from the CLI's own --data/--binance-symbol inputs.
+-}
+
+{- | Backtest-only cost stress, applied after combo adoption so adopted venue
+cost floors are scaled too. Every additive cost term is scaled (base and
+volatility-scaled slippage and spread, impact, fees); funding becomes an
+explicitly adverse debit on either side (@m * |rate|@, never a side-signed
+credit). Exponents such as the impact power are not scaled. A multiplier of 1
+leaves the arguments unchanged.
+-}
+applyBacktestCostMultiplier :: Args -> Args
+applyBacktestCostMultiplier args
+    | m == 1 = args
+    | otherwise =
+        args
+            { argFee = m * argFee args
+            , argFeeFixed = m * argFeeFixed args
+            , argFeeMin = m * argFeeMin args
+            , argSlippage = m * argSlippage args
+            , argSlippageVolMult = m * argSlippageVolMult args
+            , argSlippageImpact = m * argSlippageImpact args
+            , argSpread = m * argSpread args
+            , argSpreadVolMult = m * argSpreadVolMult args
+            , -- Adverse funding: charged on either side (no side-signed credits), then scaled.
+              argFundingRate = m * abs (argFundingRate args)
+            , argFundingBySide = False
+            }
+  where
+    m = argBacktestCostMultiplier args
+
+adoptComboFromFileIfRequested :: Args -> IO Args
+adoptComboFromFileIfRequested args =
+    case (argAdoptComboFile args, argAdoptComboUuid args) of
+        (Just path, Just uuid) -> do
+            decoded <- Aeson.eitherDecodeFileStrict' path
+            let wanted = T.toLower (T.pack uuid)
+                adopted = do
+                    export <- either (\e -> Left ("cannot decode " ++ path ++ ": " ++ e)) Right decoded
+                    combo <-
+                        maybe
+                            (Left ("combo " ++ uuid ++ " not found in " ++ path))
+                            Right
+                            (find ((== wanted) . T.toLower . topComboUuid) (tceCombos export))
+                    applyTopComboForStart args combo
+            case adopted of
+                Left e -> die e
+                Right a -> pure a
+        _ -> pure args
 
 applyTopComboForStartWithUuid :: Args -> TopCombo -> Either String (Args, Maybe Text)
 applyTopComboForStartWithUuid base combo = do
@@ -25581,7 +25720,7 @@ argsFromApi baseArgs p = do
                 , argNoTradeWindows = noTradeWindows
                 , argMaxOpenPositions = pickMaybe (apMaxOpenPositions p) (argMaxOpenPositions baseArgs)
                 , argMaxOpenPerBase = pickMaybe (apMaxOpenPerBase p) (argMaxOpenPerBase baseArgs)
-                , argMaxGrossExposure = pickMaybe (apMaxGrossExposure p) (argMaxGrossExposure baseArgs)
+                , argMaxGrossExposure = tightenExposureLimit (argMaxGrossExposure baseArgs) (pickMaybe (apMaxGrossExposure p) (argMaxGrossExposure baseArgs))
                 , argMaxNetExposure = pickMaybe (apMaxNetExposure p) (argMaxNetExposure baseArgs)
                 , argMaxExposurePerBase = pickMaybe (apMaxExposurePerBase p) (argMaxExposurePerBase baseArgs)
                 , argMinEdge = pick (apMinEdge p) (argMinEdge baseArgs)
@@ -31636,6 +31775,32 @@ trainLstmWithPersistence args lookback cfg series = do
     savePersistedLstmModelMaybe mPath trainBars model
     pure (model, hist)
 
+{- | Backtest-only signal-delay stress. @preds !! t@ is the next-bar price
+predicted at bar @t@; with a delay of @n@ the decision at bar @t@ uses the
+return predicted at bar @t - n@, rescaled to bar @t@'s price. The first @n@
+bars have no prediction (NaN), so they cannot open positions.
+-}
+delayNextPricePredictions :: Int -> [Double] -> [Double] -> [Double]
+delayNextPricePredictions n prices preds
+    | n <= 0 = preds
+    | otherwise = zipWith delayed [0 ..] preds
+  where
+    priceV = V.fromList prices
+    predV = V.fromList preds
+    delayed :: Int -> Double -> Double
+    delayed t _ =
+        case (priceV V.!? t, priceV V.!? (t - n), predV V.!? (t - n)) of
+            (Just now, Just past, Just pastPred)
+                | t >= n && past > 0 -> now * pastPred / past
+            _ -> 0 / 0
+
+-- | Delay per-bar values by @n@ bars, repeating the first value; length is preserved.
+delayStepValues :: Int -> [a] -> [a]
+delayStepValues n xs =
+    case xs of
+        (x : _) | n > 0 -> take (length xs) (replicate n x ++ xs)
+        _ -> xs
+
 computeBacktestSummary :: Args -> Int -> PriceSeries -> Maybe BinanceEnv -> IO BacktestSummary
 computeBacktestSummary args lookback series mBinanceEnv = do
     seriesWindow <-
@@ -32267,11 +32432,15 @@ computeBacktestSummary args lookback series mBinanceEnv = do
         baseCfgBacktest = baseCfg{ecOpenTimes = V.fromList <$> backtestOpenTimes, ecOpenPrices = V.fromList <$> backtestOpens}
 
         offsetBacktestPred = max 0 (trainEnd - predStart)
-        kalPredBacktest = drop offsetBacktestPred kalPredAll
-        lstmPredBacktest = drop offsetBacktestPred lstmPredAll
+        signalDelay = argBacktestSignalDelayBars args
+        -- Delay over the whole prediction history, then slice, so the first
+        -- backtest bars use the forecasts made just before the slice.
+        predPrices = drop predStart prices
+        kalPredBacktest = drop offsetBacktestPred (delayNextPricePredictions signalDelay predPrices kalPredAll)
+        lstmPredBacktest = drop offsetBacktestPred (delayNextPricePredictions signalDelay predPrices lstmPredAll)
         kalPredTune = take (max 0 (tuneSize - 1)) kalPredAll
         lstmPredTune = take (max 0 (tuneSize - 1)) lstmPredAll
-        metaBacktest = fmap (drop offsetBacktestPred) mMetaAll
+        metaBacktest = fmap (drop offsetBacktestPred . delayStepValues signalDelay) mMetaAll
         metaTune = fmap (take (max 0 (tuneSize - 1))) mMetaAll
 
         ppy = periodsPerYear args

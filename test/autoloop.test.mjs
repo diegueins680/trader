@@ -1549,23 +1549,13 @@ test("autoloop workflow requires a dedicated push token and never skips post-pus
   assert.doesNotMatch(workflow, /github\.token/);
 });
 
-test("CI Fly deploy skips external billing blockers", async () => {
-  const workflow = await fs.readFile(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
-  assert.match(workflow, /overdue invoices\|update your payment information/);
-  assert.match(workflow, /blocked by Fly billing state/);
-  assert.match(workflow, /Skipping \$\{label\} deploy for this run/);
-});
-
-test("CI Fly deploy gives live position recovery one uninterrupted window", async () => {
-  const workflow = await fs.readFile(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
-  assert.match(workflow, /--wait-timeout 60m/);
-  assert.match(workflow, /timeout reached waiting for health checks to pass/);
-  assert.match(workflow, /leaving the recovering machine in place without retrying/);
-  assert.ok(
-    workflow.indexOf("timeout reached waiting for health checks to pass") <
-      workflow.indexOf("503 Service Unavailable|502 Bad Gateway|504 Gateway Timeout|failed to set release status"),
-    "application readiness timeouts must be handled before transient transport failures",
-  );
+test("GitHub Actions workflows exclude Fly deployment", async () => {
+  const directory = new URL("../.github/workflows/", import.meta.url);
+  for (const name of await fs.readdir(directory)) {
+    if (!/\.ya?ml$/.test(name)) continue;
+    const workflow = await fs.readFile(new URL(name, directory), "utf8");
+    assert.doesNotMatch(workflow, /flyctl|fly\s+deploy|superfly\/|FLY_API_TOKEN|fly\.io\/install/i, name);
+  }
 });
 
 test("CI pins the checked-in Haskell toolchain without downloading a second compiler for HLint", async () => {
@@ -1580,16 +1570,6 @@ test("CI pins the checked-in Haskell toolchain without downloading a second comp
     assert.match(workflow, /--retry 2 --connect-timeout 15 --max-time 120/);
     assert.doesNotMatch(workflow, /apt-get install[^\n]*hlint/);
   }
-});
-
-test("CI Fly deploy reports app-scoped token fixes for unauthorized apps", async () => {
-  const workflow = await fs.readFile(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
-  assert.match(workflow, /unauthorized\|not authorized\|permission denied\|access denied/);
-  assert.match(workflow, /token validation error\|no verified tokens/);
-  assert.match(workflow, /FLY_API_TOKEN_FRONTEND failed Fly authentication; retrying frontend deploy with FLY_API_TOKEN/);
-  assert.match(workflow, /Set GitHub secret \$\{token_secret_name\} to a Fly deploy token scoped to that app/);
-  assert.match(workflow, /FLY_API_TOKEN_RESEARCH/);
-  assert.match(workflow, /FLY_API_TOKEN_FRONTEND/);
 });
 
 test("Hetzner deploy retries SSH failures and deploys only green commits", async () => {
@@ -1893,6 +1873,17 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(compose, /TRADER_EXECUTION_MAKER_TIMEOUT_SEC: \$\{TRADER_EXECUTION_MAKER_TIMEOUT_SEC:-3\}/);
   assert.match(main, /lookupTrimmedEnv "TRADER_EXECUTION_MAKER_FIRST"/);
   assert.match(main, /"executionPath"/);
+  // Startup switch orders are placed outside the candle loop; they must reach the same records.
+  assert.match(main, /\(Just portfolioCapitalPreservation\) \(recordBotStartupOrders mOps metrics mJournal mWebhook\) sym/);
+  // Recorded before post-operation optimization can replace the arguments and signal.
+  assert.match(main, /recordStartupOrders st0\n\s+if wantSwitch && appliedSwitch && desiredPos \/= 0\n\s+then botOptimizeAfterOperation st0/);
+  // A recording failure must not stop a worker that may already hold a position.
+  assert.match(main, /recorded <-\n\s+trySync \$ do\n\s+metricsRecordOrder metrics order/);
+  assert.match(main, /startup order recording failed: /);
+  assert.match(
+    main,
+    /recordBotStartupOrders mOps metrics mJournal mWebhook st =[\s\S]{0,600}metricsRecordOrder metrics order[\s\S]{0,700}"startup" \.= True[\s\S]{0,1400}"bot\.order"[\s\S]{0,1400}persistPositionOriginMaybe mOps/,
+  );
 
   const hetznerTrading = await fs.readFile(
     new URL("../deploy/hetzner/trader.trading.env.managed", import.meta.url),
@@ -1905,21 +1896,25 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(hetznerTrading, /^TRADER_BOT_DISABLED_SYMBOLS=MATICUSDT$/m);
   assert.match(
     hetznerTrading,
-    /^TRADER_BOT_SYMBOLS=SOLUSDT,BCHUSDT,NEARUSDT,ARBUSDT,DOGEUSDT,ETHUSDT$/m,
+    /^TRADER_BOT_SYMBOLS=SOLUSDT,BCHUSDT,NEARUSDT,ARBUSDT,DOGEUSDT,ETHUSDT,AAVEUSDT,LINKUSDT,UNIUSDT$/m,
   );
-  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS=6$/m);
-  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS_STARTUP=6$/m);
-  assert.match(hetznerTrading, /^TRADER_BOT_AUTOSTART_MAX_BOTS=6$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS=9$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS_STARTUP=9$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_AUTOSTART_MAX_BOTS=9$/m);
   assert.match(hetznerTrading, /^TRADER_BOT_START_MAX_SYMBOLS=8$/m);
   assert.match(hetznerTrading, /^TRADER_TOP_COMBOS_SYNC_EVERY_SEC=900$/m);
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_ROLLOUT_MODE=shadow/);
   assert.match(hetznerTrading, /TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT=5/);
   assert.match(hetznerTrading, /TRADER_BOT_START_METHOD=ta_best/);
-  // Six workers at this cap keep aggregate configured exposure at or below 100% of equity.
+  // The cap stays above every pinned combo's backtested minimum-size floor; the fleet ceiling bounds nine workers to 100%.
   assert.match(hetznerTrading, /^TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP=0\.1666$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_MAX_GROSS_EXPOSURE=1\.0$/m);
+  assert.match(compose, /TRADER_BOT_MAX_GROSS_EXPOSURE: \$\{TRADER_BOT_MAX_GROSS_EXPOSURE:-\}/);
+  assert.match(main, /mMaxGrossExposure <- readBotStartupNonNegativeDoubleEnv "TRADER_BOT_MAX_GROSS_EXPOSURE" maxGrossExposureRaw/);
+  assert.match(main, /maxGrossExposure = tightenExposureLimit \(argMaxGrossExposure base\)/);
   assert.match(
     hetznerTrading,
-    /^TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS=[0-9a-f-]{36}(?:,[0-9a-f-]{36}){5}$/m,
+    /^TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS=[0-9a-f-]{36}(?:,[0-9a-f-]{36}){8}$/m,
   );
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_MAX_BOT_WEIGHT=0\.01/);
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_MAX_GROSS_WEIGHT=0\.05/);

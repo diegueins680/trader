@@ -128,6 +128,21 @@
         "formal/research/causal-ppo-v7-contract.md",
         "formal/research/causal-ppo-v7-source.json",
         "scripts/formal/causal_ppo_learner.py",
+        "scripts/research/causal_ope_v8.py",
+        "formal/research/causal-ope-v8-contract.md",
+        "formal/research/causal-ope-v8-source.json",
+        "scripts/formal/causal_ope.py",
+        "scripts/research/ope_rational_v3.py",
+        "formal/research/ope-rational-v3-contract.md",
+        "formal/research/ope-rational-v3-source.json",
+        "scripts/formal/ope_capacity.py",
+        "scripts/research/causal_ope_v9.py",
+        "formal/research/causal-ope-v9-contract.md",
+        "formal/research/causal-ope-v9-source.json",
+        "scripts/formal/causal_ope_successor.py",
+        "formal/research/optimizer-numerics-contract.md",
+        "formal/research/optimizer-numerics-source.json",
+        "scripts/formal/optimizer_numerics.py",
         "formal/research/split-isolation-contract.md",
         "scripts/formal/split_isolation.py",
         "formal/research/observation-causality-contract.md",
@@ -981,6 +996,66 @@
         {
           "id": "F-RL-PPO-V7-CONFORMANCE",
           "statement": "Registered synthetic runs are deterministic and reject by default and under a wrong version; every first-rollout action and behavior probability equals an independent recomputation from the seeded actor and the replayed uniform draws; every first-rollout critic target equals an independent exact-rational evaluation of the correctly rounded GAE recursion bit for bit; normalized advantages are centered with magnitude at most the square root of the rollout length up to rounding; rewriting every outcome from step k onward leaves earlier transitions, actions and behavior probabilities unchanged; a terminal row publishes its reward as the target; and invalid outcomes, out-of-bound values and sub-floor probabilities reject."
+        },
+        {
+          "id": "F-RL-OPE-V8-SOURCE",
+          "statement": "Causal OPE v8 has a completely reviewed source boundary: activation-first default rejection, an exact import list whose transitive closure contains no frozen v1 training, evaluation or loading module, admission of exactly the causal-value-v6 and causal-ppo-v7 result types under their own versions, rejection of the whole evaluation when any run is shorter than the horizon so that no run is dropped or padded, horizon-prefix-only access to every run, a 2^-10 floor on every evaluated behavior probability with the value learner's probabilities required to be exactly 11/12 or 1/24, magnitude guards on rewards and supplied values, distinct (version, seed) streams, a checked estimate and a single publication site; it neither trains nor samples and has no file, artifact, policy or order effect."
+        },
+        {
+          "id": "F-RL-OPE-V8-ARITH",
+          "statement": "Under one correctly rounded sum and three correctly rounded quotients the three recorded softmax probabilities sum to one within 2u/(1-u) for u = 2^-53; with one rounded addition and a uniform draw on the 2^-53 grid, the probability with which the cumulative rule draws each action differs from its recorded probability by at most 2^-50; for a recorded probability of at least 2^-10 the drawing probability is positive and differs relatively by at most 2^-40, which fails without the floor; over at most 32 decisions the trajectory weight formed from recorded probabilities is within a factor 2^-34 of one of the weight under the drawing law; and the binary64 conversions of 11/12 and 1/24 are within 2^-53 relatively."
+        },
+        {
+          "id": "F-RL-OPE-V8-FLOW",
+          "statement": "The finite causal-OPE abstraction publishes only after activation, conversion of every requested run, the stream-distinctness check and a checked estimate; no run is dropped; and any failure is terminal and publishes nothing."
+        },
+        {
+          "id": "F-RL-OPE-V8-CONFORMANCE",
+          "statement": "Registered synthetic evaluations over both successor learners are deterministic and reject by default and under a wrong version; every published estimate field equals an independent exact-rational evaluation of the recorded transitions; a target equal to the recorded behavior gives unit weights and full effective sample size; for every evaluated policy-gradient step the exact drawing probabilities counted on the 2^-53 grid reproduce the recorded action and lie within the certified gaps of the recorded probabilities; rewriting every outcome beyond the horizon leaves the evaluation unchanged; a run ending at the horizon is admitted; short, forged, reused, out-of-domain and oversized inputs reject; and the estimator's rational size limit rejects six fixture runs at horizon 32 while admitting four."
+        },
+        {
+          "id": "F-RL-OPE-V3-SOURCE",
+          "statement": "Exact OPE v3 equals the hash-pinned reviewed ope-rational-v2 module up to exactly three registered tokens, each occurring once: the version string, the entry name and a rational size limit of 2^20 bits instead of 8192; the predecessor's complete definition lock, activation-first default rejection, whole-batch admission, checked arithmetic primitives and private publication boundary therefore apply verbatim; the bounds are 256 episodes and 32 decisions; and it imports only the standard library and has no file, artifact, policy or order effect."
+        },
+        {
+          "id": "F-RL-OPE-V3-ARITH",
+          "statement": "For every admitted batch of 1..256 episodes and 1..32 decisions of finite binary64 values, every value handed to the estimator's size check has numerator and denominator bit lengths of at most 1,006,337, below the 2^20-bit limit, so the size check cannot reject an admitted batch: each checked value has a multiplier, a product of powers of behavior numerators below 2^53 and a power of two, that makes it an integer, and a magnitude bound; a reduced denominator divides the multiplier; and the product, common-multiple sum, reciprocal-probability and common-multiplier quotient rules preserve such certificates, while an unreduced fraction is not so bounded."
+        },
+        {
+          "id": "F-RL-OPE-V3-FLOW",
+          "statement": "Through the source identity with ope-rational-v2, the finite exact-OPE abstraction performs no arithmetic before whole-batch admission and publishes only a complete batch; any failure is terminal and publishes nothing."
+        },
+        {
+          "id": "F-RL-OPE-V3-CONFORMANCE",
+          "statement": "Registered synthetic batches are deterministic and reject by default and under a wrong version; every published field equals an independent exact-rational oracle and equals ope-rational-v2 wherever that publishes; in instrumented runs over uniform, full-mantissa, subnormal, largest-finite and mixed binary64 inputs every checked value is integral under its certificate's concrete multiplier and within its magnitude and bit bounds; a full 256-episode 32-decision batch that the predecessor rejects is admitted; lowering the limit to 8192 rejects the same batch; and invalid, foreign-typed and oversized batches reject."
+        },
+        {
+          "id": "F-RL-OPE-V9-SOURCE",
+          "statement": "Causal OPE v9 equals the hash-pinned reviewed causal-ope-v8 module up to exactly the registered tokens with exact occurrence counts: the version string, the entry name, the estimator module ope_rational_v3 and the estimator entry estimate_v3; the predecessor's complete AST lock, activation-first rejection, recognized learner results, whole-evaluation rejection of a short run, prefix-only access, 2^-10 behavior floor, magnitude guards, distinct streams, checked estimate and single publication therefore apply verbatim; the estimator behind the import is the hash-pinned certified ope-rational-v3; and the transitive import closure is the predecessor's with that estimator in place of ope-rational-v2 and contains no frozen v1 module."
+        },
+        {
+          "id": "F-RL-OPE-V9-ARITH",
+          "statement": "The predecessor's rounded-softmax, sampling-law, floor and trajectory-weight gap implications hold unchanged for the same learners, floor and horizon; every behavior probability, target probability, value and count the adapter admits lies in ope-rational-v3's admitted domain, which the magnitude guard alone would not give; and that estimator's certified size bound of 1,006,337 bits is below its 2^20-bit limit, so an evaluation that passes the adapter's admission is not rejected for size."
+        },
+        {
+          "id": "F-RL-OPE-V9-FLOW",
+          "statement": "Through the source identity with causal-ope-v8, the finite causal-OPE abstraction publishes only after activation, conversion of every requested run, the stream-distinctness check and a checked estimate; no run is dropped; and any failure is terminal and publishes nothing."
+        },
+        {
+          "id": "F-RL-OPE-V9-CONFORMANCE",
+          "statement": "Registered synthetic evaluations over both successor learners are deterministic and reject by default and under a wrong version; every published estimate field equals an independent exact-rational evaluation of the recorded transitions and equals causal-ope-v8 wherever that publishes; a target equal to the recorded behavior gives unit weights and full effective sample size; six and 48 runs at the full 32-decision horizon, which the predecessor rejects, are published; a model with subnormal target probabilities and largest admitted values is published; and short, forged, reused, foreign-typed and out-of-domain inputs reject."
+        },
+        {
+          "id": "F-RL-OPTNUM-V5-SOURCE",
+          "statement": "Every arithmetic expression of causal-optimizer-v5 is classified under a complete AST hash as a matrix product, an element-wise NumPy operation or reduction, a binary64 scalar expression or an exact expression, and the classification equals the source's set of 36 binary operations; each of the five matrix products is followed by the reviewed finiteness check before use or publication, the hidden-layer gradient through its column sum; all arithmetic of the three entries runs inside errstate(all=raise) and a guarded try that publishes nothing on failure; publication admits only finite snapshots; and the hash-pinned successor learners build optimizer chains only with create_v5 and update_v5 at the default learning rate, at most 16384 updates per network."
+        },
+        {
+          "id": "F-RL-OPTNUM-V5-ARITH",
+          "statement": "In binary64, an infinite or NaN operand makes every sum, difference, product and fused multiply-add infinite or NaN, so a finite checked matrix product had no overflowed intermediate, while infinities can cancel to NaN; a silently underflowed product is within half a subnormal step of exact, at most 2^-1067 per entry of 256 terms; under the standard rounding model every clipped gradient entry is at most 1 + 2^-44 in magnitude, the first moment stays within 1 + 2^-42, the second within [0, 1 + 2^-40] and m^2 <= 54 v is preserved by an update; with 1 - 0.999^t <= (1 - 0.9^t)^2 for the computed binary64 corrections at t = 1..16384, the computed Adam step is at most 7.5 times a learning rate in (0, 1], and the published parameter fl(old - delta) moves by at most 7.5 lr (1 + 2^-53) + 2^-53 |old|, where the subtraction rounding can exceed the step bound for learning rates far below the spacing of binary64 near old; and from initial parameters of magnitude at most 8, 16384 updates at learning rate 0.0003 keep every parameter below 2^6 and every network output below 2^11."
+        },
+        {
+          "id": "F-RL-OPTNUM-V5-CONFORMANCE",
+          "statement": "Twelve crafted overflow, cancellation, moment-overflow and underflow cases publish nothing; matrix-product entries with underflowing products stay within the certified bound of the exact rational value; over twelve chains from create_v5 at learning rates 0.0003, 1 and 2.5e-17 every published update keeps the moment bounds, m^2 <= 54 v and the movement bound, a crafted update at learning rate 2.5e-17 moves every parameter by 2^-52, beyond the step bound and within the movement bound, and every output is within 17 times the largest output-layer weight; initial parameters over 512 seeds are at most 8 in magnitude; and the final snapshots of registered successor-learner runs satisfy the run bounds."
         },
         {
           "id": "F-RL-SPLIT-SOURCE",

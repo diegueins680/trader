@@ -5316,6 +5316,404 @@ class CausalPpoV7Tests(unittest.TestCase):
         self.assertTrue({'F-RL-PPO-V7-SOURCE','F-RL-PPO-V7-ARITH','F-RL-PPO-V7-FLOW','F-RL-PPO-V7-CONFORMANCE'}<=set(target['evidenceRequirements']))
 
 
+class CausalOpeV8Tests(unittest.TestCase):
+    @staticmethod
+    def proof():
+        import causal_ope as p
+        return p
+
+    def test_source_smt_model_and_oracles(self):
+        p=self.proof()
+        r=p.check_causal_ope()
+        self.assertEqual(r['smt'],{'F-RL-OPE-V8-ARITH':'unsat'})
+        b=r['bounds']
+        self.assertEqual((b['behaviorFloorLog2'],b['lawGapLog2'],b['stepGapLog2'],b['weightGapLog2'],b['horizonBound'],
+                          b['certifiedImplications'],b['satisfiableControls']),(-10,-50,-40,-34,32,4,1))
+        self.assertEqual((r['model']['states'],r['model']['transitions'],r['model']['publishingTransitions']),(48,52,4))
+        self.assertEqual((r['source']['closure'],r['source']['frozenModulesInClosure']),
+                         (['causal_ope_v8','causal_optimizer_v5','causal_ppo_v7','causal_replay_v3','causal_transition_v4',
+                           'causal_value_v6','gae_targets_v2','ope_rational_v2','ppo_objective_v2','replay_accounting_v2',
+                           'value_objective_v2'],0))
+        c=r['conformance']
+        self.assertEqual((c['runs'],c['evaluations'],c['oracleEpisodes'],c['samplingLawChecks'],c['prefixRewrites'],
+                          c['rejections'],c['capacityRejections'],c['marketDataReads']),(6,18,24,96,12,26,1,0))
+
+    def test_source_mutants_reject_even_with_refreshed_lock(self):
+        p=self.proof()
+        source=(ROOT/p.SOURCE).read_text()
+        lock=read_json(ROOT/p.REGISTRY)
+        mutations=[
+            ('from fractions import Fraction as F','from fractions import Fraction as F\nimport os'),
+            ('import causal_ppo_v7 as ppo','import causal_ppo_v7 as ppo\nimport sequential_evaluation'),
+            ('enabled: object = False','enabled: object = True'),
+            ('enabled is not True or','enabled is not True and'),
+            ('    reliable: bool = False','    reliable: bool = True'),
+            ('FLOOR = 2.0 ** -10','FLOOR = 2.0 ** -100'),
+            ('HORIZON = 32','HORIZON = 64'),
+            ('WEIGHT_GAP = F(1, 2 ** 34)','WEIGHT_GAP = F(1, 2 ** 60)'),
+            ('    if len(result.transitions) < horizon:\n        raise ValueError("run shorter than the horizon")\n',''),
+            ('rows = result.transitions[:horizon]','rows = result.transitions[-horizon:]'),
+            ('recorded = result.behavior_probabilities[:horizon]','recorded = result.behavior_probabilities[1:horizon + 1]'),
+            ('type(p) is F and p in VALUE_LAW','type(p) is F'),
+            ('type(p) is float and FLOOR <= p <= 1.0','type(p) is float and 0.0 < p <= 1.0'),
+            ('ppo._bounded(ppo._number(row.reward))','float(row.reward)'),
+            ('q = tuple(ppo._bounded(x) for x in model.q)','q = model.q'),
+            ('    if v[-1] != 0.0:\n        raise ValueError("nonzero value beyond the horizon")\n',''),
+            ('        if len(set(sources)) != len(sources):\n            raise ValueError("reused generator stream")\n',''),
+            ('if estimate is None or len(estimate.episodes) != len(results):','if estimate is None:'),
+            ('episodes = tuple(_episode(result, model, horizon) for result, model in zip(results, models))',
+             'episodes = tuple(_episode(result, model, horizon) for result, model in zip(results, models) if len(result.transitions) >= horizon)'),
+            ('estimate_v2(episodes, GAMMA, enabled=True)','estimate_v2(episodes, 1.0, enabled=True)'),
+            ('        sources = tuple(','        open("sink", "w")\n        sources = tuple('),
+            ('except (ArithmeticError, ValueError, TypeError, MemoryError):\n        return None',
+             'except (ArithmeticError, ValueError, TypeError, MemoryError):\n        return Evaluation(VERSION, ESTIMATOR, GAMMA, 0, (), FLOOR, LAW_GAP, WEIGHT_GAP, None)'),
+        ]
+        for old,new in mutations:
+            with self.subTest(mutation=new), self.assertRaises(ValueError):
+                self.assertIn(old,source)
+                changed=source.replace(old,new,1)
+                p.extract(changed,dict(lock,**p.registry_for(changed)))
+        with self.assertRaisesRegex(ValueError,'module effect drift|reviewed definition drift'):
+            p.extract(source.replace('0.99','0.98'))
+
+    def test_frozen_module_in_closure_and_support_drift_reject(self):
+        p=self.proof()
+        actual=p.read_module
+        with self.assertRaisesRegex(ValueError,'frozen-free import closure'):
+            p.extract(read=lambda name: actual(name)+'\nimport sequential_evaluation\n' if name=='ope_rational_v2' else actual(name))
+        with self.assertRaisesRegex(ValueError,'external import closure'):
+            p.extract(read=lambda name: actual(name)+'\nimport socket\n' if name=='ope_rational_v2' else actual(name))
+        with self.assertRaisesRegex(ValueError,'estimator limits'):
+            p.extract(read=lambda name: actual(name).replace('MAX_DECISIONS = 32','MAX_DECISIONS = 64') if name=='ope_rational_v2' else actual(name))
+        with self.assertRaisesRegex(ValueError,'support drift'):
+            lock=read_json(ROOT/p.REGISTRY)
+            lock['supportHashes']['scripts/research/causal_ppo_v7.py']='0'*64
+            p.extract(registry=lock)
+
+    def test_model_mutants_bound_drift_and_solver_fail_closed(self):
+        p=self.proof()
+        for mutant in ('drop-run','publish-partial','unchecked-estimate'):
+            with self.assertRaisesRegex(ValueError,'before every run was converted'):
+                p.model(mutant)
+        for kwargs in ({'floor':p.Q(1,2**100)},{'law_gap':p.Q(1,2**51)},{'horizon':64},{'law_gap':p.Q(1,2**40)}):
+            with self.subTest(drift=kwargs), self.assertRaises(ValueError):
+                p.prove(None,**kwargs)
+        for answer in (z3.sat,z3.unknown):
+            with patch('ppo_successor.z.Solver') as solver:
+                solver.return_value.check.return_value=answer
+                with self.assertRaises(Exception):
+                    p.prove()
+        with patch.object(p.z,'Solver') as solver:
+            solver.return_value.check.return_value=z3.unknown
+            with self.assertRaises(Exception):
+                p.prove()
+
+    def test_sampling_law_counts_the_draw_grid(self):
+        p=self.proof()
+        low,cut,law=p.sampling_law((0.25,0.5,0.25))
+        self.assertEqual((low,cut,law),(2**51,3*2**51,(p.Q(1,4),p.Q(1,2),p.Q(1,4))))
+        # An unfloored probability is drawn 2^47 times more often than recorded: the floor is necessary.
+        tiny=p.sampling_law((2.0**-100,0.5,0.5))[2][0]
+        self.assertEqual(tiny,p.Q(1,2**53))
+        self.assertGreater(tiny/p.Q(1,2**100),2**40)
+
+    def test_registered_importer_and_ledger_state(self):
+        import shield_consumers as consumer
+        self.assertEqual(consumer.OPE_ADAPTER,{'causal_ope_v8'})
+        with self.assertRaisesRegex(ValueError,'unregistered research consumer'):
+            consumer.research_importers({'scripts/research/other_evaluator.py':'from ope_rational_v2 import estimate_v2'})
+        self.assertIn(['scripts/research/causal_ope_v8.py','from ope_rational_v2 import VERSION as ESTIMATOR, Episode, Estimate, estimate_v2'],
+                      consumer.research_importers())
+        ledger=read_json(ROOT/'formal/research/proof-ledger.json')
+        target=next(o for o in ledger['missionObligations'] if o['number']==10)
+        self.assertEqual((target['status'],target['requiredCertificates']),('open',[]))
+        self.assertTrue({'F-RL-OPE-V8-SOURCE','F-RL-OPE-V8-ARITH','F-RL-OPE-V8-FLOW','F-RL-OPE-V8-CONFORMANCE'}<=set(target['evidenceRequirements']))
+
+
+class OptimizerNumericsTests(unittest.TestCase):
+    @staticmethod
+    def proof():
+        import optimizer_numerics as p
+        return p
+
+    def test_source_lemmas_and_conformance(self):
+        p=self.proof()
+        r=p.check_optimizer_numerics()
+        self.assertEqual(r['smt'],{'F-RL-OPTNUM-V5-ARITH':'unsat'})
+        b=r['bounds']
+        self.assertEqual((b['certifiedImplications'],b['satisfiableControls'],b['momentRatio'],b['stepPerLearningRate'],
+                          b['clipExcessLog2'],b['updatesPerRun'],b['parameterBoundLog2'],b['outputBoundLog2'],b['underflowLog2']),
+                         (15,2,54,7.5,-44,16384,6,11,-1067))
+        s=r['source']
+        self.assertEqual((s['sites'],s['matrixProducts'],s['elementwise'],s['scalar'],s['learners']),(36,5,19,5,2))
+        c=r['conformance']
+        self.assertEqual((c['rangeRejections'],c['underflowChecks'],c['chains'],c['learnerSnapshots'],c['initialSeeds'],
+                          c['marketDataReads']),(12,384,12,12,512,0))
+        self.assertGreaterEqual(c['publishedUpdates'],1080)
+        self.assertTrue(all(c['observedWithinBounds'].values()) and len(c['observedWithinBounds'])==5)
+        self.assertGreater(c['roundingMovementPerLearningRate'],7.5)
+        self.assertFalse(any(key.startswith('largest') for key in c))
+
+    def test_source_mutants_reject_even_with_refreshed_lock(self):
+        p=self.proof()
+        source=p.read(p.SOURCE)
+        mutations=[
+            ('with np.errstate(all="raise"):\n            if not _admit(snapshot) or snapshot.step >= STEP_CAP:',
+             'with np.errstate(all="ignore"):\n            if not _admit(snapshot) or snapshot.step >= STEP_CAP:'),
+            ('    if not np.isfinite(preactivation).all():\n        raise ValueError("non-finite hidden state")\n',''),
+            ('    if not np.isfinite(output).all():\n        raise ValueError("non-finite output")\n',''),
+            ('            if not all(np.isfinite(g).all() for g in grads):\n                return None\n',''),
+            ('if not all(np.isfinite(g).all() for g in grads):','if not all(np.isfinite(g).all() for g in grads[2:]):'),
+            ('grads = (inputs.T @ dh, dh.sum(0), hidden.T @ residuals, residuals.sum(0))',
+             'grads = (inputs.T @ dh, dh.max(0), hidden.T @ residuals, residuals.sum(0))'),
+            ('g = grad / max(1.0, float(norm))','g = grad'),
+            ('moment = 0.9 * m + 0.1 * g','moment = 0.9 * m + 0.2 * g'),
+            ('variance = 0.999 * v + 0.001 * g**2','variance = 0.99 * v + 0.001 * g**2'),
+            ('+ 1e-8)','+ 1e-8) * 2'),
+            ('candidates.append(old - delta)','candidates.append(old - delta @ np.ones(delta.shape[-1:]))'),
+            ('hidden = np.tanh(preactivation)','hidden = np.exp(preactivation)'),
+            ('return snapshot if _admit(snapshot) else None','return snapshot'),
+            ('not np.isfinite(values).all() or','not np.isfinite(values).any() or'),
+        ]
+        for old,new in mutations:
+            with self.subTest(mutation=new), self.assertRaises(ValueError):
+                self.assertIn(old,source)
+                changed=source.replace(old,new,1)
+                p.extract(changed,p.registry_for(changed))
+        with self.assertRaisesRegex(ValueError,'reviewed optimizer or learner source drift'):
+            p.extract(source.replace('0.9 * m','0.8 * m'))
+
+    def test_learner_chain_drift_rejects(self):
+        p=self.proof()
+        source=p.read(p.SOURCE)
+        learners=[p.read(path) for path in p.LEARNERS]
+        edits=[
+            (0,'update_v5(online, inputs, np.asarray(objective.grad, dtype="float64"), enabled=True)',
+               'update_v5(online, inputs, np.asarray(objective.grad, dtype="float64"), 1.0, enabled=True)'),
+            (1,'update_v5(critic, inputs, np.asarray(residual, dtype="float64"), enabled=True)',
+               'update_v5(critic, inputs, np.asarray(residual, dtype="float64"), enabled=True, lr=0.5)'),
+            (0,'UPDATES = 4','UPDATES = 8'),
+            (1,'not 1 <= len(outcomes) <= 4096','not 1 <= len(outcomes) <= 8192'),
+            (1,'create_v5(seed, 3, enabled=True)','Snapshot(OPTIMIZER, replay.OBSERVATION, 3, 0, (), (), ())'),
+        ]
+        for index,old,new in edits:
+            with self.subTest(edit=new), self.assertRaisesRegex(ValueError,'learner optimizer chain|learner step bound|registered update bound'):
+                self.assertIn(old,learners[index])
+                changed=list(learners); changed[index]=changed[index].replace(old,new,1)
+                p.extract(source,p.registry_for(source,changed),changed)
+        with self.assertRaisesRegex(ValueError,'reviewed optimizer or learner source drift'):
+            p.extract(learners=[learners[0]+'\n',learners[1]])
+
+    def test_bound_drift_and_solver_fail_closed(self):
+        p=self.proof()
+        for kwargs in ({'ratio':40},{'step':p.Q(5)}):
+            with self.subTest(drift=kwargs), self.assertRaisesRegex(ValueError,'SAT/UNKNOWN/vacuous proof'):
+                p.prove(**kwargs)
+        for kwargs in ({'initial':40},{'updates':65536},{'step':p.Q(20)}):
+            with self.subTest(drift=kwargs), self.assertRaisesRegex(ValueError,'run bounds'):
+                p.run_bounds(**kwargs)
+        self.assertLess(p.run_bounds(),45)
+        for answer in (z3.sat,z3.unknown):
+            with patch('ppo_successor.z.Solver') as solver:
+                solver.return_value.check.return_value=answer
+                with self.assertRaises(Exception):
+                    p.prove()
+        with patch.object(p.z,'Solver') as solver:
+            solver.return_value.check.return_value=z3.unknown
+            with self.assertRaises(Exception):
+                p.prove()
+
+    def test_runtime_unchanged_and_ledger_state(self):
+        p=self.proof()
+        lock=read_json(ROOT/'formal/research/toolchain.json')['sourceHashes']
+        import hashlib
+        for path in (p.SOURCE,)+p.LEARNERS:
+            self.assertEqual(hashlib.sha256((ROOT/path).read_bytes()).hexdigest(),lock[path])
+        ledger=read_json(ROOT/'formal/research/proof-ledger.json')
+        target=next(o for o in ledger['missionObligations'] if o['number']==10)
+        self.assertEqual((target['status'],target['requiredCertificates']),('open',[]))
+        self.assertTrue({'F-RL-OPTNUM-V5-SOURCE','F-RL-OPTNUM-V5-ARITH','F-RL-OPTNUM-V5-CONFORMANCE'}<=set(target['evidenceRequirements']))
+
+
+class CausalOpeV9Tests(unittest.TestCase):
+    @staticmethod
+    def proof():
+        import causal_ope_successor as p
+        return p
+
+    def test_source_smt_model_and_oracles(self):
+        p=self.proof()
+        r=p.check_causal_ope_successor()
+        self.assertEqual(r['smt'],{'F-RL-OPE-V9-ARITH':'unsat'})
+        b=r['bounds']
+        self.assertEqual((b['behaviorFloorLog2'],b['lawGapLog2'],b['weightGapLog2'],b['horizonBound'],b['certifiedImplications'],
+                          b['satisfiableControls'],b['estimatorPeakBits'],b['estimatorLimitBits']),(-10,-50,-34,32,6,2,1006337,2**20))
+        self.assertEqual((r['model']['states'],r['model']['transitions'],r['model']['mutantsRejected']),(48,52,3))
+        self.assertEqual((r['source']['substitutions'],r['source']['substitutedTokens'],r['source']['frozenModulesInClosure'],
+                          r['source']['closure']),
+                         (4,6,0,['causal_ope_v9','causal_optimizer_v5','causal_ppo_v7','causal_replay_v3','causal_transition_v4',
+                                 'causal_value_v6','gae_targets_v2','ope_rational_v3','ppo_objective_v2','replay_accounting_v2',
+                                 'value_objective_v2']))
+        c=r['conformance']
+        self.assertEqual((c['runs'],c['evaluations'],c['oracleEpisodes'],c['predecessorAgreements'],c['capacityRuns'],
+                          c['capacityHorizon'],c['extremeModels'],c['rejections'],c['marketDataReads']),(48,10,72,3,48,32,1,19,0))
+
+    def test_source_mutants_reject_even_with_refreshed_lock(self):
+        p=self.proof()
+        source=(ROOT/p.SOURCE).read_text()
+        mutations=[
+            ('from fractions import Fraction as F','from fractions import Fraction as F\nimport os'),
+            ('import causal_ppo_v7 as ppo','import causal_ppo_v7 as ppo\nimport sequential_evaluation'),
+            ('enabled: object = False','enabled: object = True'),
+            ('    reliable: bool = False','    reliable: bool = True'),
+            ('FLOOR = 2.0 ** -10','FLOOR = 2.0 ** -100'),
+            ('HORIZON = 32','HORIZON = 64'),
+            ('RUNS = 256','RUNS = 512'),
+            ('from ope_rational_v3 import','from ope_rational_v2 import'),
+            ('estimate_v3(episodes, GAMMA, enabled=True)','estimate_v3(episodes, 1.0, enabled=True)'),
+            ('    if len(result.transitions) < horizon:\n        raise ValueError("run shorter than the horizon")\n',''),
+            ('type(p) is float and FLOOR <= p <= 1.0','type(p) is float and 0.0 < p <= 1.0'),
+            ('q = tuple(ppo._bounded(x) for x in model.q)','q = model.q'),
+            ('if estimate is None or len(estimate.episodes) != len(results):','if estimate is None:'),
+            ('"causal-ope-v9"','"causal-ope-v8"'),
+        ]
+        for old,new in mutations:
+            with self.subTest(mutation=new), self.assertRaises(ValueError):
+                self.assertIn(old,source)
+                changed=source.replace(old,new,1)
+                p.extract(changed,p.registry_for(changed))
+        with self.assertRaisesRegex(ValueError,'reviewed source, predecessor or estimator drift'):
+            p.extract(source.replace('RUNS = 256','RUNS = 255'))
+
+    def test_estimator_predecessor_and_closure_drift_reject(self):
+        p=self.proof()
+        actual=p.read_module
+        source=(ROOT/p.SOURCE).read_text()
+        def changed(name,edit):
+            read=lambda module: edit(actual(module)) if module==name else actual(module)
+            return dict(registry=p.registry_for(source,estimator=read('ope_rational_v3')),read=read)
+        with self.assertRaisesRegex(ValueError,'OPE capacity'):
+            p.extract(**changed('ope_rational_v3',lambda text:text.replace('MAX_BITS = 1048576','MAX_BITS = 8192')))
+        with self.assertRaisesRegex(ValueError,'OPE capacity'):
+            p.extract(**changed('ope_rational_v3',lambda text:text+'\nimport sequential_evaluation\n'))
+        with self.assertRaisesRegex(ValueError,'reviewed source, predecessor or estimator drift'):
+            p.extract(read=lambda module: actual(module)+'\n' if module=='ope_rational_v3' else actual(module))
+        with self.assertRaisesRegex(ValueError,'frozen-free import closure|missing closure module'):
+            p.extract(read=lambda module: actual(module)+'\nimport sequential_evaluation\n' if module=='causal_ppo_v7' else actual(module))
+        previous=(ROOT/p.PREDECESSOR).read_text()
+        both=('RUNS = 256','RUNS = 512')
+        with self.assertRaises(ValueError):
+            later=source.replace(*both); earlier=previous.replace(*both)
+            p.extract(later,p.registry_for(later,earlier),earlier)
+
+    def test_solver_fail_closed_and_ledger_state(self):
+        p=self.proof()
+        for answer in (z3.sat,z3.unknown):
+            with patch('ppo_successor.z.Solver') as solver:
+                solver.return_value.check.return_value=answer
+                with self.assertRaises(Exception):
+                    p.prove()
+        with patch.object(p.z,'Solver') as solver:
+            solver.return_value.check.return_value=z3.unknown
+            with self.assertRaises(Exception):
+                p.prove()
+        self.assertNotIn('ope_rational_v2',(ROOT/p.SOURCE).read_text())
+        ledger=read_json(ROOT/'formal/research/proof-ledger.json')
+        target=next(o for o in ledger['missionObligations'] if o['number']==10)
+        self.assertEqual((target['status'],target['requiredCertificates']),('open',[]))
+        self.assertTrue({'F-RL-OPE-V9-SOURCE','F-RL-OPE-V9-ARITH','F-RL-OPE-V9-FLOW','F-RL-OPE-V9-CONFORMANCE'}<=set(target['evidenceRequirements']))
+
+
+class OpeRationalV3Tests(unittest.TestCase):
+    @staticmethod
+    def proof():
+        import ope_capacity as p
+        return p
+
+    def test_source_bound_model_and_oracles(self):
+        p=self.proof()
+        r=p.check_ope_capacity()
+        self.assertEqual(r['smt'],{'F-RL-OPE-V3-ARITH':'unsat'})
+        b=r['bounds']
+        self.assertEqual((b['limitBits'],b['certifiedPeakBits'],b['slackBits'],b['configurations'],b['checkedCallsAtCapacity'],
+                          b['certifiedImplications'],b['satisfiableControls']),(2**20,1006337,42239,8192,116486,6,1))
+        self.assertEqual((r['source']['status'],r['source']['substitutions'],r['source']['definitions']),('exhaustively_checked',3,10))
+        self.assertEqual((r['model']['states'],r['model']['transitions'],r['model']['mutantsRejected']),(23,24,1))
+        c=r['conformance']
+        self.assertEqual((c['oracleCases'],c['predecessorAgreements'],c['instrumentedRuns'],c['checkedCalls'],c['capacityEpisodes'],
+                          c['capacityDecisions'],c['rejections'],c['limitControls'],c['marketDataReads']),(65,64,25,37845,256,32,17,1,0))
+        self.assertTrue(8192<c['observedCapacityBits']<=b['certifiedPeakBits'])
+        self.assertGreaterEqual(c['tightestCallPercent'],50)
+
+    def test_source_mutants_reject_even_with_refreshed_lock(self):
+        p=self.proof()
+        source=(ROOT/p.SOURCE).read_text()
+        mutations=[
+            ('from math import isfinite','from math import isfinite\nimport os'),
+            ('enabled: object = False','enabled: object = True'),
+            ('enabled is not True or','enabled is not True and'),
+            ('    reliable: bool = False','    reliable: bool = True'),
+            ('MAX_BITS = 1048576','MAX_BITS = 2097152'),
+            ('MAX_EPISODES = 256','MAX_EPISODES = 512'),
+            ('MAX_DECISIONS = 32','MAX_DECISIONS = 64'),
+            ('"ope-rational-v3"','"ope-rational-v2"'),
+            ('value.numerator.bit_length() > MAX_BITS or','value.numerator.bit_length() > MAX_BITS and'),
+            ('    return _bounded(a * b)','    return a * b'),
+            ('weight = _mul(weight, _div(target, behavior))','weight = _mul(weight, _div(target, max(behavior, Fraction(1, 2))))'),
+            ('all(0 < b <= 1 for b in episode.behavior)','all(0 < b for b in episode.behavior)'),
+            ('    if not all(_episode_valid(episode, horizon) for episode in episodes):\n        return None\n',''),
+            ('    except (ArithmeticError, ValueError, TypeError, MemoryError):\n        return None',
+             '    except (ArithmeticError, ValueError, TypeError, MemoryError):\n        return Estimate(VERSION, 0, 0, None, 0, 0, 0, 0, 0, ())'),
+        ]
+        for old,new in mutations:
+            with self.subTest(mutation=new), self.assertRaises(ValueError):
+                self.assertIn(old,source)
+                changed=source.replace(old,new,1)
+                p.extract(changed,p.registry_for(changed))
+        with self.assertRaisesRegex(ValueError,'reviewed source or predecessor drift'):
+            p.extract(source.replace('MAX_BITS = 1048576','MAX_BITS = 2097152'))
+        previous=(ROOT/p.PREDECESSOR).read_text()
+        with self.assertRaisesRegex(ValueError,'reviewed source or predecessor drift'):
+            p.extract(previous=previous+'\n')
+        # A predecessor changed together with the successor is still caught by the predecessor's own lock.
+        both=('weights > 0','weights >= 0')
+        with self.assertRaises(ValueError):
+            changed=source.replace(*both); earlier=previous.replace(*both)
+            self.assertNotEqual(changed,source)
+            p.extract(changed,p.registry_for(changed,earlier),earlier)
+
+    def test_bound_drift_unsound_rule_and_solver_fail_closed(self):
+        p=self.proof()
+        nodes,_=p.extract()
+        with self.assertRaisesRegex(ValueError,'certified bound exceeds the limit'):
+            p.prove(nodes,limit=2**19)
+        self.assertEqual(p.bits(nodes,1,1),5378)
+        reg=read_json(ROOT/p.REGISTRATION)
+        for name,rule in (('add',lambda x,y:p.Cert(x.odd,max(x.two,y.two),max(x.mag,y.mag)+1)),
+                          ('mul',lambda x,y:p.Cert(p._merge(x.odd,y.odd,max),x.two+y.two,x.mag+y.mag)),
+                          ('add',lambda x,y:p.Cert(p._merge(x.odd,y.odd,max),max(x.two,y.two),max(x.mag,y.mag)))):
+            with self.subTest(rule=name), patch.object(p,name,rule), self.assertRaisesRegex(ValueError,'certified per-call bound'):
+                p.conformance(nodes,reg)
+        for answer in (z3.sat,z3.unknown):
+            with patch('ppo_successor.z.Solver') as solver:
+                solver.return_value.check.return_value=answer
+                with self.assertRaises(Exception):
+                    p.lemmas()
+        with patch.object(p.z,'Solver') as solver:
+            solver.return_value.check.return_value=z3.unknown
+            with self.assertRaises(Exception):
+                p.lemmas()
+
+    def test_ledger_state_and_untouched_adapter(self):
+        import shield_consumers as consumer
+        self.assertEqual(consumer.OPE_ADAPTER,{'causal_ope_v8'})
+        self.assertNotIn('ope_rational_v3',(ROOT/'scripts/research/causal_ope_v8.py').read_text())
+        ledger=read_json(ROOT/'formal/research/proof-ledger.json')
+        target=next(o for o in ledger['missionObligations'] if o['number']==10)
+        self.assertEqual((target['status'],target['requiredCertificates']),('open',[]))
+        self.assertTrue({'F-RL-OPE-V3-SOURCE','F-RL-OPE-V3-ARITH','F-RL-OPE-V3-FLOW','F-RL-OPE-V3-CONFORMANCE'}<=set(target['evidenceRequirements']))
+
+
 class CausalValueV6Tests(unittest.TestCase):
     @staticmethod
     def proof():
