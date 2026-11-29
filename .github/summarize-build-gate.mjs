@@ -2,6 +2,9 @@
 // Input: log lines on stdin (already filtered on the server to these events).
 // Output: one JSON object of counts and millisecond statistics. Only the fixed
 // enum labels and numbers these events carry are read; nothing else is echoed.
+// An optional line {"processStartedAt": "<ISO time>"} gives the start of the running
+// API process: an attempt that began before it and never finished died with an
+// earlier process, so it is counted as abandoned instead of still open.
 import { createInterface } from "node:readline";
 
 const nowMs = Number(process.argv[2] ?? Date.now());
@@ -12,6 +15,7 @@ const dbReads = {};
 let first = null;
 let last = null;
 let parsed = 0;
+let processStartedAtMs = null;
 
 const num = value => (typeof value === "number" && Number.isFinite(value) ? value : null);
 const push = (bucket, key, value) => { if (value != null) (bucket[key] ??= []).push(value); };
@@ -27,6 +31,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (start < 0) continue;
   let event;
   try { event = JSON.parse(line.slice(start)); } catch { continue; }
+  if (typeof event?.processStartedAt === "string") {
+    const startedAtMs = Date.parse(event.processStartedAt);
+    if (Number.isFinite(startedAtMs) && startedAtMs > 0) processStartedAtMs = startedAtMs;
+    continue;
+  }
   const atMs = num(event?.atMs);
   if (atMs == null || typeof event.attemptId !== "string") continue;
   parsed += 1;
@@ -48,6 +57,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
 const byOrigin = {};
 const open = [];
+let abandoned = 0;
 for (const [attemptId, entry] of gate) {
   const bucket = (byOrigin[entry.origin] ??= { finished: 0, waitMs: [], heldMs: [], startsAtMs: [] });
   if (entry.waitingAtMs != null) bucket.startsAtMs.push(entry.waitingAtMs);
@@ -59,6 +69,7 @@ for (const [attemptId, entry] of gate) {
     // Still queued or still holding the gate when the logs were read.
     const holding = entry.acquiredAtMs != null;
     const sinceMs = holding ? entry.acquiredAtMs : entry.waitingAtMs;
+    if (processStartedAtMs != null && sinceMs < processStartedAtMs) { abandoned += 1; continue; }
     const phase = openPhase.get(attemptId);
     open.push({
       origin: entry.origin, state: holding ? "holding" : "waiting", ageMs: Math.max(0, nowMs - sinceMs),
@@ -77,6 +88,8 @@ console.log(JSON.stringify({
   events: parsed,
   windowMs: first == null ? null : { first, last, spanMs: last - first, sinceLastMs: nowMs - last },
   gate: gateSummary,
+  processStartedAtMs,
+  abandoned,
   open: open.sort((a, b) => b.ageMs - a.ageMs).slice(0, 10).map(row => ({ ...row, ageMs: Math.round(row.ageMs) })),
   syncPhasesMs: statsOf(phases),
   dbReadsMs: statsOf(dbReads),
