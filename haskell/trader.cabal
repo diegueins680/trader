@@ -583,6 +583,7 @@ test-suite portfolio-risk-v1-tests
   main-is:             PortfolioRiskMain.hs
   other-modules:       Trader.PortfolioRisk
                      , Trader.PortfolioSelection
+                     , PortfolioRiskFixture
   default-language:    Haskell2010
   build-depends:       base >=4.14 && <4.20
                      , aeson >=1.5

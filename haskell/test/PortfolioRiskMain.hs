@@ -4,6 +4,9 @@ module Main (main) where
 import Control.Monad (forM_, unless)
 import Data.Ratio ((%))
 import Data.Text (Text)
+import Data.List (tails)
+import PortfolioRiskFixture (fixtureCloses, fixtureScales, fixtureSymbols)
+import Trader.PortfolioSelection (PortfolioMember (..), PortfolioMetrics (..), PortfolioRolloutMode (..), PortfolioSelection (..))
 import Trader.PortfolioRisk
 
 assert :: String -> Bool -> IO ()
@@ -57,4 +60,25 @@ main = do
     assert "duplicate day" (rejected decision request (valid{rpRows = take 59 rows ++ [head rows]}))
     assert "mismatched identity" (rejected decision (reverse request) valid)
     assert "zero variance" (rejected decision request (valid{rpRows = [r{rrReturnsPpm = [0, 0]} | r <- rows]}))
-    putStrLn "portfolio risk v1: synthetic cases passed"
+    let selected =
+            PortfolioSelection 10 100 1 9 PortfolioShadow
+                [PortfolioMember "uuid-a" "AAVEUSDT" 0.125, PortfolioMember "uuid-b" "ETHUSDT" 0.125]
+                (PortfolioMetrics 0 0 0 0 0 0 0 0 0) 2 1 "test"
+    assert "existing selector adapter" (selectionRequest 11 selected == Right [("AAVEUSDT", 1250), ("ETHUSDT", 1250)])
+    assert "expired selector rejected" (either (const True) (const False) (selectionRequest 100 selected))
+    let historicalRows =
+            zipWith
+                (\(_, before) (at, after) -> RiskRow at (at + 60000) (zipWith (\p q -> quot ((q - p) * 1000000) p) before after))
+                fixtureCloses
+                (drop 1 fixtureCloses)
+        windows = take (length historicalRows - 60) (map (take 60) (tails historicalRows))
+        q = [(symbol, 1111) | symbol <- fixtureSymbols]
+    assert "fixture covers every historical decision" (length windows == length fixtureScales)
+    forM_ (zip windows fixtureScales) $ \(history, (expected, expectedDiagonal)) -> do
+        let at = rrAvailableMs (last history)
+            inputs = RiskPanel fixtureSymbols history
+        a <- either fail pure (allocate ShrunkCovariance at q inputs)
+        b <- either fail pure (allocate DiagonalOnly at q inputs)
+        assert "historical shrunk exact oracle" (allocationScale a == expected % 1000)
+        assert "historical diagonal exact oracle" (allocationScale b == expectedDiagonal % 1000)
+    putStrLn "portfolio risk v1: synthetic and historical oracle cases passed"
