@@ -2971,6 +2971,71 @@
       "invariants": [{ "id": "C-CI-I1", "statement": "A failed/cancelled/skipped required check cannot be interpreted as green; manual dispatch cannot deploy an unverified branch tip." }],
       "failures": [{ "id": "C-CI-F1", "statement": "Missing secret, failed check, stale commit, or concurrent superseding run prevents promotion." }],
       "evidence": [{ "level": "static", "path": ".github/workflows/ci.yml", "contains": "verify" }]
+    },
+    {
+      "id": "H-PORTFOLIO-RISK-V1",
+      "title": "Correlation-aware research allocation overlay",
+      "features": [
+        "exact common-scale allocation",
+        "shrunk covariance risk",
+        "empirical expected shortfall",
+        "causal aligned inputs",
+        "existing portfolio selector adapter"
+      ],
+      "criticality": "safety",
+      "implementation": [
+        "haskell/app/Trader/PortfolioRisk.hs",
+        "formal/research/portfolio-risk-v1-contract.md"
+      ],
+      "uses": [
+        "G-FINITE",
+        "G-FAIL-CLOSED",
+        "G-CAUSAL",
+        "G-REDUCE-ONLY",
+        "G-BOUNDED",
+        "G-DETERMINISTIC",
+        "G-NO-LOOKAHEAD"
+      ],
+      "dependsOn": [
+        "H-COMBOS",
+        "H-RISK"
+      ],
+      "requires": [
+        {
+          "id": "H-PORTFOLIO-RISK-V1-R1",
+          "statement": "Admit only canonical aligned, complete, bounded and causal 60-row history and bounded signed requests; selector adapter rejects invalid chronology and duplicate identities."
+        }
+      ],
+      "ensures": [
+        {
+          "id": "H-PORTFOLIO-RISK-V1-E1",
+          "statement": "Return maximal feasible common scale on the 1/1000 grid with exact rational weights and risk estimates."
+        }
+      ],
+      "invariants": [
+        {
+          "id": "H-PORTFOLIO-RISK-V1-I1",
+          "statement": "No amplification or sign reversal; gross and member caps and registered model variance and empirical tail caps hold for accepted allocation; no order authority."
+        }
+      ],
+      "failures": [
+        {
+          "id": "H-PORTFOLIO-RISK-V1-F1",
+          "statement": "Invalid, stale, unavailable, unaligned or degenerate active evidence rejects with no allocation."
+        }
+      ],
+      "evidence": [
+        {
+          "level": "regression",
+          "path": "haskell/test/PortfolioRiskMain.hs",
+          "contains": "variance bound"
+        },
+        {
+          "level": "static",
+          "path": "formal/research/portfolio-risk-v1-contract.md",
+          "contains": "Proof sketch"
+        }
+      ]
     }
   ]
 }
