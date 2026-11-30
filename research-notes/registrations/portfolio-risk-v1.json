@@ -1,0 +1,60 @@
+{
+  "id": "portfolio-risk-v1",
+  "registeredAt": "2026-11-30",
+  "scope": "Research only, fixed current fleet; no live orders or strategy promotion.",
+  "symbols": [
+    "AAVEUSDT",
+    "ARBUSDT",
+    "BCHUSDT",
+    "DOGEUSDT",
+    "ETHUSDT",
+    "LINKUSDT",
+    "NEARUSDT",
+    "SOLUSDT",
+    "UNIUSDT"
+  ],
+  "source": "Binance USD-M perpetual contract daily klines, UTC",
+  "historical": {
+    "startOpen": "2026-07-01",
+    "lastOpen": "2026-11-29",
+    "classification": "exposed development diagnostic only"
+  },
+  "prospective": {
+    "firstOutcomeOpen": "2026-12-02",
+    "lastOutcomeOpen": "2027-01-19",
+    "classification": "future-only, before existing Jan 21 protected window; no tuning or early stopping",
+    "availability": "collect and archive timestamped decision-time input before outcomes; do not backfill a missing decision"
+  },
+  "lookbackReturns": 60,
+  "returnUnit": "integer parts per million; truncate toward zero",
+  "weightsUnit": "basis points of equity; exact rational output",
+  "requestBpPerSymbol": 1111,
+  "grossCapBp": 10000,
+  "memberCapBp": 1666,
+  "dailyVarianceCap": "1/2500",
+  "dailyExpectedShortfallCap": "7/200",
+  "covarianceDiagonalShrinkage": "1/5",
+  "tailCount": 3,
+  "scaleGrid": 1000,
+  "decisionDelayMs": 60000,
+  "maxLastBarAgeMs": 300000,
+  "comparators": [
+    "cash",
+    "unscaled equal requested weights",
+    "diagonal-only variance risk overlay"
+  ],
+  "metrics": [
+    "gross exposure",
+    "realized daily volatility",
+    "worst daily loss",
+    "maximum drawdown",
+    "terminal gross return",
+    "turnover"
+  ],
+  "costSensitivityBp": [
+    0,
+    10,
+    25
+  ],
+  "adoption": "No automatic adoption. Prospective input availability, full costs, actual strategy exposure, reconciliation, execution reservations, and separately approved release required."
+}
