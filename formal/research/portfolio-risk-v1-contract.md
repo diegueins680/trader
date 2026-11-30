@@ -28,3 +28,6 @@ Proof sketch (exact rational domain): C is PSD because z^T C z=sum of squared ce
 Prospective validation must archive contemporaneous data/inputs and output before outcomes, with immutable content identity, record missing decisions rather than backfill, and independently reconcile costs and actual exposures. Do not inspect existing protected research holdouts. No automatic enforcement or merge.
 
 References: Markowitz (1952), Portfolio Selection, doi:10.1111/j.1540-6261.1952.tb01525.x; Ledoit & Wolf (2004), A well-conditioned estimator for large-dimensional covariance matrices, doi:10.1016/S0047-259X(03)00096-4 (fixed shrinkage is a simplified implementation, not their fitted estimator); Rockafellar & Uryasev (2000), Optimization of Conditional Value-at-Risk, doi:10.21314/JOR.2000.038.
+
+## Historical evidence update
+91 development decisions evaluated using an independent exhaustive exact-integer reference; Haskell cross-check fixtures authored but not executed. See research-notes/portfolio-risk-v1-2026-11-30/README.md. The prospective capture executable and script are research-only and unexecuted. The formal registry and Cabal changes require source-lock regeneration and a fresh full formal run; existing receipts remain historical, not rewritten as if re-executed.

@@ -1,0 +1,13 @@
+# Portfolio risk v1: validation and prospective runbook
+
+The registered historical panel contains 152 daily candles per symbol (1,368 total), 151 complete aligned return rows, 91 chronological test decisions. See binance-closes.json, decision-scales.json and development-report.json. The fixed equal-weight request is 1111 bp for each of nine assets; it does not reproduce the pinned strategies. All historical dates are exposed development data. The exact integer exhaustive-grid reference executed during data collection; the Haskell binary search is checked against both oracle scales on all 91 decisions by the authored Cabal suite.
+
+At 10 bp approximate turnover costs: unscaled -7.45% terminal, 43.25% drawdown, 3.74% daily volatility; diagonal +9.04%, 25.07%, 2.41%; shrunk +5.19%, 23.13%, 2.07%. Cash 0%. No funding, spread, realistic fills or liquidation. The close-to-close accounting proxy assumes data available after the preceding close and is not a trade at that price. Risk reduction partly reflects lower gross exposure; neither economic superiority nor independent confirmation is established.
+
+## Reproduction and prospective evidence
+
+From haskell/: cabal test portfolio-risk-v1-tests --test-show-details=direct; cabal build exe:portfolio-risk-v1; cabal list-bin exe:portfolio-risk-v1. CI and exact-candidate formal source-lock regeneration are required; no local GHC, Cabal, Fourmolu, HLint or Z3 was available in the authoring environment.
+
+The prospective collector scripts/research/portfolio_risk_capture_v1.py takes --binary PATH --archive DIR. On each registered UTC outcome-open day 2026-12-02 through 2027-01-19, launch at 00:01 UTC with a trusted UTC clock, pinned approved binary and independently timestamped append-only archive. It fetches 61 completed candles per symbol, records request/receipt timestamps and raw bytes, creates an exclusive day receipt, invokes the Haskell research CLI and rejects late/missing/duplicate capture. A local file alone is not authenticated evidence; external independent timestamping and source/binary attestation are mandatory before counting any prospective observation. Missing days remain missing. Do not run against later protected windows or tune from prospective results. Evaluate after the window ends with the registered controls and cost sensitivities; no automatic activation. The collector is authored, not executed or scheduled. A separate outcome evaluator, actual strategy-position replay, funding/fills, and admission/reservation refinement remain outstanding.
+
+Production trading, fleet configuration, account credentials and rollout remain unchanged. No merge until canonical CI and formal receipts are freshly regenerated and independently reviewed.

@@ -2985,7 +2985,9 @@
       "criticality": "safety",
       "implementation": [
         "haskell/app/Trader/PortfolioRisk.hs",
-        "formal/research/portfolio-risk-v1-contract.md"
+        "formal/research/portfolio-risk-v1-contract.md",
+        "haskell/research/PortfolioRiskResearchMain.hs",
+        "scripts/research/portfolio_risk_capture_v1.py"
       ],
       "uses": [
         "G-FINITE",
