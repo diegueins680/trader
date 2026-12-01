@@ -31,7 +31,8 @@ jobs:
           ghc: "9.4.8"
           cabal: "3.12.1.0"
       - name: Install pinned solver dependencies
-        run: python3 -m pip install --require-hashes --only-binary=:all: -r scripts/formal/requirements.txt
+        run: >-
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/formal/requirements.txt
       - name: Check scoped exact-real lemmas and grid model
         run: python3 scripts/research/portfolio_risk_proof_v1.py
       - name: Check prospective collector syntax
