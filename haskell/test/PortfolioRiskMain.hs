@@ -1,13 +1,15 @@
 {-# LANGUAGE OverloadedStrings #-}
+
 module Main (main) where
 
 import Control.Monad (forM_, unless)
+import Data.Either (isLeft)
+import Data.List (tails)
 import Data.Ratio ((%))
 import Data.Text (Text)
-import Data.List (tails)
 import PortfolioRiskFixture (fixtureCloses, fixtureScales, fixtureSymbols)
-import Trader.PortfolioSelection (PortfolioMember (..), PortfolioMetrics (..), PortfolioRolloutMode (..), PortfolioSelection (..))
 import Trader.PortfolioRisk
+import Trader.PortfolioSelection (PortfolioMember (..), PortfolioMetrics (..), PortfolioRolloutMode (..), PortfolioSelection (..))
 
 assert :: String -> Bool -> IO ()
 assert label ok = unless ok (fail label)
@@ -61,11 +63,19 @@ main = do
     assert "mismatched identity" (rejected decision (reverse request) valid)
     assert "zero variance" (rejected decision request (valid{rpRows = [r{rrReturnsPpm = [0, 0]} | r <- rows]}))
     let selected =
-            PortfolioSelection 10 100 1 9 PortfolioShadow
+            PortfolioSelection
+                10
+                100
+                1
+                9
+                PortfolioShadow
                 [PortfolioMember "uuid-a" "AAVEUSDT" 0.125, PortfolioMember "uuid-b" "ETHUSDT" 0.125]
-                (PortfolioMetrics 0 0 0 0 0 0 0 0 0) 2 1 "test"
+                (PortfolioMetrics 0 0 0 0 0 0 0 0 0)
+                2
+                1
+                "test"
     assert "existing selector adapter" (selectionRequest 11 selected == Right [("AAVEUSDT", 1250), ("ETHUSDT", 1250)])
-    assert "expired selector rejected" (either (const True) (const False) (selectionRequest 100 selected))
+    assert "expired selector rejected" (isLeft (selectionRequest 100 selected))
     let historicalRows =
             zipWith
                 (\(_, before) (at, after) -> RiskRow at (at + 60000) (zipWith (\p q -> quot ((q - p) * 1000000) p) before after))

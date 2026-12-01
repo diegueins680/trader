@@ -9,6 +9,7 @@ import qualified Data.ByteString.Lazy.Char8 as BL
 import Data.Ratio (denominator, numerator)
 import Data.Text (Text)
 import System.Exit (die)
+import System.IO (stdin)
 import Trader.PortfolioRisk
 
 parseInput :: Value -> Parser (Integer, [(Text, Integer)], RiskPanel)
@@ -39,7 +40,7 @@ output a =
 
 main :: IO ()
 main = do
-    raw <- BL.getContents
+    raw <- BL.hGet stdin 131073
     if BL.length raw > 131072
         then die "oversized risk input"
         else do

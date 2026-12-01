@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+
 module PortfolioRiskFixture (fixtureSymbols, fixtureCloses, fixtureScales) where
 
 import Data.Text (Text)

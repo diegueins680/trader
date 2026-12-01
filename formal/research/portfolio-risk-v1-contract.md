@@ -31,3 +31,6 @@ References: Markowitz (1952), Portfolio Selection, doi:10.1111/j.1540-6261.1952.
 
 ## Historical evidence update
 91 development decisions evaluated using an independent exhaustive exact-integer reference; Haskell cross-check fixtures authored but not executed. See research-notes/portfolio-risk-v1-2026-11-30/README.md. The prospective capture executable and script are research-only and unexecuted. The formal registry and Cabal changes require source-lock regeneration and a fresh full formal run; existing receipts remain historical, not rewritten as if re-executed.
+
+## Qualification follow-up (2026-11-30)
+The first CI run compiled the research executable but failed formatting and source-lock preflight. The risk module and CLI are now built by a standalone local Cabal package under haskell/research; the production trader.cabal and reviewed application inventory are restored unchanged. The new package uses the existing Trader.PortfolioSelection source via ../app, not a duplicated selector. A scoped Z3/grid harness is authored; it has not been executed yet. Canonical receipt changes are deterministic source-digest projections only, pending independent full CI reproduction; no solver outputs, obligations or historic financial evidence are promoted. No live path is connected.

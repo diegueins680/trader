@@ -45,8 +45,9 @@ data Allocation = Allocation
 dayMs :: Integer
 dayMs = 86400000
 
--- | Caller verifies eligibility, configuration, provenance and account.
--- This adapter cannot grant live authority.
+{- | Caller verifies eligibility, configuration, provenance and account.
+This adapter cannot grant live authority.
+-}
 selectionRequest :: Integer -> PortfolioSelection -> Either String [(Text, Integer)]
 selectionRequest decision selection = do
     let generated = toInteger (psGeneratedAtMs selection)
@@ -81,8 +82,9 @@ variance xs =
 dot :: [Rational] -> [Rational] -> Rational
 dot a b = sum (zipWith (*) a b)
 
--- | Largest feasible common scale on the registered 1/1000 grid.
--- Returned weights are equity fractions, not executable quantities.
+{- | Largest feasible common scale on the registered 1/1000 grid.
+Returned weights are equity fractions, not executable quantities.
+-}
 allocate :: CovarianceMode -> Integer -> [(Text, Integer)] -> RiskPanel -> Either String Allocation
 allocate mode decision request panel = do
     let symbols = rpSymbols panel
