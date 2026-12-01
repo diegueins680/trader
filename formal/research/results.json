@@ -3445,9 +3445,9 @@
           "units": -0.0025
         },
         "insolvency": {
-          "costs": 0,
+          "costs": 0.0,
           "done": true,
-          "equity": -1,
+          "equity": -1.0,
           "failure": "equity_exhausted",
           "pending": -1,
           "rows": 1,
@@ -3461,29 +3461,29 @@
         "invalid_gate": {
           "costs": 0,
           "done": true,
-          "equity": 1,
+          "equity": 1.0,
           "failure": "invalid_observation_or_position",
           "pending": -1,
           "rows": 0,
           "t": 0,
           "trace": [],
-          "units": 0
+          "units": 0.0
         },
         "invalid_market": {
           "costs": 0,
           "done": true,
-          "equity": 1,
+          "equity": 1.0,
           "failure": "invalid_market_transition",
           "pending": 1,
           "rows": 0,
           "t": 0,
           "trace": [],
-          "units": 0
+          "units": 0.0
         },
         "missed_fill": {
-          "costs": 0,
+          "costs": 0.0,
           "done": false,
-          "equity": 1,
+          "equity": 1.0,
           "failure": null,
           "pending": -1,
           "rows": 6,
@@ -3503,7 +3503,7 @@
             "mark_old_and_advance",
             "append_row"
           ],
-          "units": 0
+          "units": 0.0
         },
         "ordinary": {
           "costs": 0.00025,
@@ -3568,7 +3568,7 @@
             "liquidate",
             "append_row"
           ],
-          "units": 0
+          "units": 0.0
         }
       },
       "scope": "synthetic actual-helper projected traces; observations/rewards are not quotiented"
@@ -3580,7 +3580,7 @@
         8,
         12,
         97,
-        9223372036854776000
+        9223372036854775808
       ],
       "scope": "exhaustive reachable class-seven states at five registered lifts; not universal runtime refinement",
       "successorComparisons": 3600
@@ -3607,9 +3607,9 @@
       "gridTraces": 486,
       "scenarios": {
         "inherited_pending": {
-          "costs": 0,
+          "costs": 0.0,
           "done": false,
-          "equity": 1,
+          "equity": 1.0,
           "failure": null,
           "pending": 2,
           "rows": 1,
@@ -3618,12 +3618,12 @@
             "mark_old_and_advance",
             "append_row"
           ],
-          "units": 0
+          "units": 0.0
         },
         "insolvency": {
-          "costs": 0,
+          "costs": 0.0,
           "done": true,
-          "equity": -1,
+          "equity": -1.0,
           "failure": "equity_exhausted",
           "pending": -1,
           "rows": 1,
@@ -3637,29 +3637,29 @@
         "invalid_gate": {
           "costs": 0,
           "done": true,
-          "equity": 1,
+          "equity": 1.0,
           "failure": "invalid_observation_or_position",
           "pending": -1,
           "rows": 0,
           "t": 0,
           "trace": [],
-          "units": 0
+          "units": 0.0
         },
         "invalid_market": {
           "costs": 0,
           "done": true,
-          "equity": 1,
+          "equity": 1.0,
           "failure": "invalid_market_transition",
           "pending": 1,
           "rows": 0,
           "t": 0,
           "trace": [],
-          "units": 0
+          "units": 0.0
         },
         "missed_fill": {
-          "costs": 0,
+          "costs": 0.0,
           "done": false,
-          "equity": 1,
+          "equity": 1.0,
           "failure": null,
           "pending": -1,
           "rows": 1,
@@ -3669,7 +3669,7 @@
             "target_fill",
             "append_row"
           ],
-          "units": 0
+          "units": 0.0
         },
         "ordinary": {
           "costs": 0.00025,
@@ -3714,7 +3714,7 @@
             "liquidate",
             "append_row"
           ],
-          "units": 0
+          "units": 0.0
         }
       },
       "scope": "instrumented actual helpers/row publication; no universal refinement",
@@ -3732,7 +3732,7 @@
           "liquidate",
           "append_row"
         ],
-        "units": 0
+        "units": 0.0
       }
     },
     "model": {
@@ -3793,48 +3793,48 @@
       "cashResidualWithinTolerance": true,
       "failureScenarios": {
         "insolvency": {
-          "cashError": 0,
-          "equity": -1,
+          "cashError": 0.0,
+          "equity": -1.0,
           "failure": "equity_exhausted",
-          "netReturn": -2,
+          "netReturn": -2.0,
           "positiveWealth": false,
-          "rewardError": 0,
+          "rewardError": 0.0,
           "rewards": [
-            -200
+            -200.0
           ],
           "rows": 1
         },
         "invalid_gate": {
-          "cashError": 0,
-          "equity": 1,
+          "cashError": 0.0,
+          "equity": 1.0,
           "failure": "invalid_observation_or_position",
           "netReturn": null,
           "positiveWealth": true,
-          "rewardError": 0,
+          "rewardError": 0.0,
           "rewards": [
-            0
+            0.0
           ],
           "rows": 0
         },
         "invalid_market": {
-          "cashError": 0,
-          "equity": 1,
+          "cashError": 0.0,
+          "equity": 1.0,
           "failure": "invalid_market_transition",
           "netReturn": null,
           "positiveWealth": true,
-          "rewardError": 0,
+          "rewardError": 0.0,
           "rewards": [
-            0
+            0.0
           ],
           "rows": 0
         },
         "solvent_risk": {
-          "cashError": 0,
+          "cashError": 0.0,
           "equity": 0.74975,
           "failure": "capital_floor",
           "netReturn": -0.25025,
           "positiveWealth": true,
-          "rewardError": 0,
+          "rewardError": 0.0,
           "rewards": [
             -25.025
           ],
@@ -3843,14 +3843,14 @@
       },
       "gridEpisodes": 1944,
       "nonadditiveReplay": {
-        "cashError": 0,
+        "cashError": 0.0,
         "equity": 0.9993749999999999,
         "failure": null,
         "netReturn": -0.0006250000000000977,
         "positiveWealth": true,
         "rewardError": 8.881784197001252e-16,
         "rewards": [
-          0,
+          0.0,
           2.499999999999991,
           -2.5000000000000013
         ],
@@ -3915,7 +3915,7 @@
     "surface": {
       "actionDomain": [
         -0.25,
-        0,
+        0.0,
         0.25
       ],
       "callbacks": [
@@ -4765,7 +4765,7 @@
     "haskell/research/InferenceProcessV2.hs": "d5a01cded9ab8b110e0e14ad7348323102e1452e5c2a4fb9397284d722bb2ad1",
     "haskell/research/PortfolioRiskResearchMain.hs": "7f18eb0eb77f6f1eaecfe07a6a2517998a08ba36f06eb759de1d1efdd8f72471",
     "haskell/research/SnapshotRequestV3.hs": "75894ae701096cda051269c3f86162a1527b688ebaf8749c3fd2fc077991fc85",
-    "haskell/research/Trader/PortfolioRisk.hs": "207a7459039cb8f66469e7193cdd0b7cf29af3575e2f19ef01a49dc124e2ec18",
+    "haskell/research/Trader/PortfolioRisk.hs": "874f6fe8e661fec4d3e54062cd2a626d76f50e679d42789223ee386241c3ce07",
     "haskell/research/cabal.project": "1414c3508d5c4ae71cd5c5507e98a058d63a01dcf4ae029741b62abab9183e0f",
     "haskell/research/portfolio-risk-v1.cabal": "7efa057572fdbf68ebe0b0567ca5e012a7b1768e24f894e4ccf264c5957023d6",
     "haskell/scripts/rollup_performance.sh": "450d7650ca208938cbc4c7ef24c630415b9a15c06e8bbdb06437942354c5d5e4",

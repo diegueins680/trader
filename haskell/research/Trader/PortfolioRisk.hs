@@ -10,7 +10,7 @@ module Trader.PortfolioRisk (
     allocate,
 ) where
 
-import Control.Monad (unless)
+import Control.Monad (unless, when)
 import Data.List (nub, sort, sortOn, transpose)
 import Data.Ratio ((%))
 import Data.Text (Text)
@@ -61,7 +61,7 @@ selectionRequest decision selection = do
         Left "selection chronology or expiry"
     unless (not (null members) && length members <= 9 && length (nub symbols) == length symbols && length (nub uuids) == length uuids) $
         Left "selection identity"
-    unless (all (not . T.null . T.strip) uuids) $
+    when (any (T.null . T.strip) uuids) $
         Left "empty member identity"
     traverse member (sortOn pmSymbol members)
   where
@@ -111,7 +111,7 @@ allocate mode decision request panel = do
         covariance = case mode of
             ShrunkCovariance -> (4 * variance projected + diagonal) / 5
             DiagonalOnly -> diagonal
-        es = max 0 (mean (take 3 (reverse (sort (map negate projected)))))
+        es = max 0 (negate (mean (take 3 (sort projected))))
         feasible k =
             let s = k % 1000
              in s * gross <= 1
@@ -130,7 +130,7 @@ allocate mode decision request panel = do
             (scale * es)
   where
     validSymbol s =
-        elem s ["AAVEUSDT", "ARBUSDT", "BCHUSDT", "DOGEUSDT", "ETHUSDT", "LINKUSDT", "NEARUSDT", "SOLUSDT", "UNIUSDT"]
+        s `elem` ["AAVEUSDT", "ARBUSDT", "BCHUSDT", "DOGEUSDT", "ETHUSDT", "LINKUSDT", "NEARUSDT", "SOLUSDT", "UNIUSDT"]
     validRow n row =
         rrEndMs row > 0
             && mod (rrEndMs row) dayMs == 0

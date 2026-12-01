@@ -626,7 +626,7 @@
     "formal/research/optimizer-numerics-contract.md": "5377b9d0f0844c3e7ce49e4552c01f7d3a9ae39be1fc23fae21a247e453fd814",
     "research-notes/registrations/optimizer-numerics-engineering.json": "147a84764c555fa393f8ce5005776c5922802e38d54bd428194535054222ffdc",
     "formal/research/optimizer-numerics-source.json": "d5595730e110184e5295ccfa90fb424f91cfbd576363b57817274a9b5cb56dcb",
-    "haskell/research/Trader/PortfolioRisk.hs": "207a7459039cb8f66469e7193cdd0b7cf29af3575e2f19ef01a49dc124e2ec18",
+    "haskell/research/Trader/PortfolioRisk.hs": "874f6fe8e661fec4d3e54062cd2a626d76f50e679d42789223ee386241c3ce07",
     "haskell/test/PortfolioRiskMain.hs": "e95c54b9a01503af722ef6f17ab69f56898514daa2d4f9e24b92998b4eeacea6",
     "haskell/test/PortfolioRiskFixture.hs": "2ab0e05872ed078c8b882b0ef4fcdcf4a389618ed957cf1726901c49dc4e7a00",
     "haskell/research/PortfolioRiskResearchMain.hs": "7f18eb0eb77f6f1eaecfe07a6a2517998a08ba36f06eb759de1d1efdd8f72471",
