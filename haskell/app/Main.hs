@@ -381,9 +381,12 @@ import Trader.LiveGap (
  )
 import Trader.LiveOrderIntent (
     LiveRiskHaltAction (..),
+    RankedVote (..),
     desiredPositionForSignalWithVolConf,
+    leaderboardRankPriority,
     liveRiskHaltAction,
     orderDirectionForTransition,
+    rankedExitTarget,
  )
 import Trader.LstmPersistence (lstmModelKey)
 import Trader.MarketContext (MarketModel (..), buildMarketModel, marketMeasurementAt)
@@ -397,6 +400,7 @@ import Trader.MarketDataIntegrity (
     mdfLastCloseTimeMs,
     mdfLastOpenTimeMs,
     mdfStale,
+    nextMarketOpenTime,
     validateMarketSeriesBars,
     validateMarketSeriesContinuity,
  )
@@ -421,6 +425,8 @@ import Trader.MarketRisk (
 import Trader.Method (Method (..), methodCode, methodIsTechnicalAnalysis, parseMethod, runtimeMethod, selectPredictions)
 import Trader.Metrics (BacktestMetrics (..), computeMetrics)
 import Trader.NeuralGovernor (
+    CandleDecisionContext (..),
+    CandleFeedback (..),
     NeuralGovernorConfig (..),
     NeuralGovernorDecision (..),
     NeuralGovernorFeatures (..),
@@ -432,6 +438,7 @@ import Trader.NeuralGovernor (
     neuralGovernorDecide,
     neuralGovernorEnsureState,
     neuralGovernorHoldReason,
+    neuralGovernorObserveCandle,
     neuralGovernorObserveTrade,
     neuralGovernorOpenBlockReason,
     neuralGovernorRolloutModeCode,
@@ -6670,6 +6677,22 @@ data BotAdjustments = BotAdjustments
     }
     deriving (Eq, Show)
 
+data RankedAuthority = RankedAuthority
+    { authorityCombo :: !TopCombo
+    , authoritySince :: !Int64
+    , authorityVote :: !(Maybe RankedVote)
+    }
+
+data IntervalStudy = IntervalStudy
+    { studyState :: !NeuralGovernorState
+    , studyScores :: !(M.Map String Double)
+    , studyError :: !(Maybe String)
+    }
+    deriving (Generic, Show)
+
+instance ToJSON IntervalStudy
+instance FromJSON IntervalStudy
+
 data BotState = BotState
     { botArgs :: !Args
     , botSettings :: !BotSettings
@@ -6696,6 +6719,9 @@ data BotState = BotState
     , botRestoredSlippages :: ![Double] -- fill-slippage observations restored from the previous session's snapshot
     , botTrades :: ![Trade]
     , botCloseTimingSamples :: ![BotCloseTimingSample]
+    , botRankedAuthority :: !(IORef (Maybe RankedAuthority))
+    , botIntervalStudies :: !(M.Map String IntervalStudy)
+    , botCandleDecision :: !CandleDecisionContext
     , botNeuralGovernorState :: !NeuralGovernorState
     , botPerfStats :: !BotPerfStats
     , botAdjustments :: !BotAdjustments
@@ -7369,6 +7395,21 @@ neuralGovernorFeaturesForBot args sym drawdown lossStreak marketGovernor latest 
             , ngfSymbolFeature = neuralGovernorTextFeature (normalizeSymbol sym)
             , ngfMethodFeature = neuralGovernorTextFeature (methodCode (argMethod args))
             , ngfIntervalFeature = neuralGovernorTextFeature (argInterval args)
+            }
+
+candleDecisionForBot :: Args -> Int -> NeuralGovernorFeatures -> CandleDecisionContext
+candleDecisionForBot args startingPosition features =
+    let ppy = periodsPerYear args
+        perBarVol = (/ sqrt ppy) <$> ngfVolatility features
+        referenceSize = max 1e-6 (argMaxPositionSize args)
+        futures = argPlatform args == PlatformBinance && argBinanceMarket args == MarketFutures
+     in CandleDecisionContext
+            { cdcFeatures = features
+            , cdcStartingPosition = startingPosition
+            , cdcAllowShort = futures && argPositioning args == LongShort
+            , cdcSwitchCost = estimatedPerSideCost args referenceSize perBarVol
+            , cdcFundingPerBar = if futures then argFundingRate args / ppy else 0
+            , cdcFundingBySide = argFundingBySide args
             }
 
 neuralGovernorDecisionForBot ::
@@ -8219,6 +8260,7 @@ botStatusJson st =
             , "openTrade" .= fmap botOpenTradeJson (botOpenTrade st)
             , "performance" .= perfJson
             , "marketGovernor" .= marketGovernorDecisionJson marketGovernor
+            , "intervalLearning" .= botIntervalStudies st
             , "neuralGovernor" .= neuralGovernorStatusJson (bsNeuralGovernorConfig (botSettings st)) (botNeuralGovernorState st) neuralGovernorDecision
             , "adaptive" .= adaptiveJson
             , "costCalibration"
@@ -8707,23 +8749,20 @@ restoreTradeMemoryFromSnapshotMaybe mDir tenantKey args sym = do
                 Just snap -> restoreTradeMemoryFromStatus (botTradeMemorySnapshotContext args sym) (bssStatus snap)
     pure restored
 
-restoreNeuralGovernorStateFromSnapshotMaybe :: Maybe FilePath -> TenantKey -> Args -> String -> NeuralGovernorConfig -> IO NeuralGovernorState
+restoreNeuralGovernorStateFromSnapshotMaybe :: Maybe FilePath -> TenantKey -> Args -> String -> NeuralGovernorConfig -> IO (NeuralGovernorState, M.Map String IntervalStudy)
 restoreNeuralGovernorStateFromSnapshotMaybe mDir tenantKey args sym cfg = do
-    mSnap <- readBotStatusSnapshotMaybe mDir tenantKey sym
-    let restored =
-            case mSnap of
-                Nothing -> Nothing
-                Just snap ->
-                    if not (botSnapshotMatchesTradeMemoryContext args sym (bssStatus snap))
-                        then Nothing
-                        else case bssStatus snap of
-                            Aeson.Object o ->
-                                case KM.lookup "neuralGovernor" o of
-                                    Just (Aeson.Object ng) ->
-                                        KM.lookup "state" ng >>= AT.parseMaybe Aeson.parseJSON
-                                    _ -> Nothing
-                            _ -> Nothing
-    pure (maybe (initNeuralGovernorState cfg) (neuralGovernorEnsureState cfg) restored)
+    snapshot <- readBotStatusSnapshotMaybe mDir tenantKey sym
+    let status = do
+            snap <- snapshot
+            let value = bssStatus snap
+            Aeson.Object fields <- Just value
+            if botSnapshotMatchesTradeMemoryContext args sym value then Just fields else Nothing
+        primary = do
+            fields <- status
+            Aeson.Object ng <- KM.lookup "neuralGovernor" fields
+            KM.lookup "state" ng >>= AT.parseMaybe Aeson.parseJSON
+        studies = status >>= KM.lookup "intervalLearning" >>= AT.parseMaybe Aeson.parseJSON
+    pure (maybe (initNeuralGovernorState cfg) (neuralGovernorEnsureState cfg) primary, fromMaybe M.empty studies)
 
 restoreCloseTimingSamplesFromSnapshotMaybe :: Maybe FilePath -> TenantKey -> Args -> String -> IO [BotCloseTimingSample]
 restoreCloseTimingSamplesFromSnapshotMaybe mDir tenantKey args sym = do
@@ -10138,7 +10177,10 @@ fit API compute limits, carry a symbol, and avoid the disabled-symbol list.
 -}
 topCombosDeployableOverrideTargets :: ApiComputeLimits -> Args -> [String] -> [Text] -> TopCombosExport -> [(String, TopCombo)]
 topCombosDeployableOverrideTargets limits args disabledSymbols overrideUuids export =
-    dedupeTopComboTargets (mapMaybe resolve overrideUuids)
+    let approved = mapMaybe resolve overrideUuids
+        best a b = if topComboTradePriorityKey a < topComboTradePriorityKey b then a else b
+        winners = M.fromListWith best approved
+     in [(sym, combo) | sym <- dedupeStable (map fst approved), Just combo <- [M.lookup sym winners]]
   where
     combosByUuid = M.fromList [(topComboUuid combo, combo) | combo <- tceCombos export]
     resolve comboUuid = do
@@ -11383,10 +11425,15 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                                                 state <- readMVar (brStateVar runtime)
                                                 let flat = vectorLastOr 0 (botPositions state) == 0
                                                     targetUuid = Just (topComboUuid targetCombo)
+                                                setRankedAuthority state (Just targetCombo)
                                                 pure $
                                                     if flat && botComboUuid state /= targetUuid
                                                         then Just symbol
                                                         else Nothing
+                                            (Nothing, BotRunning runtime) -> do
+                                                state <- readMVar (brStateVar runtime)
+                                                setRankedAuthority state Nothing
+                                                pure Nothing
                                             _ -> pure Nothing
                                 let restartSymbols =
                                         if orphanScanReady
@@ -11569,7 +11616,8 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
     restoredTrades <- restoreTradeMemoryFromSnapshotMaybe mBotStateDir tenantKey args sym
     restoredCloseTimingSamples <- restoreCloseTimingSamplesFromSnapshotMaybe mBotStateDir tenantKey args sym
     restoredSlippages <- restoreSlippageObservationsFromSnapshotMaybe mBotStateDir tenantKey args sym
-    restoredNeuralGovernorState <- restoreNeuralGovernorStateFromSnapshotMaybe mBotStateDir tenantKey args sym (bsNeuralGovernorConfig settings)
+    rankedAuthority <- newIORef Nothing
+    (restoredNeuralGovernorState, restoredIntervalStudies) <- restoreNeuralGovernorStateFromSnapshotMaybe mBotStateDir tenantKey args sym (bsNeuralGovernorConfig settings)
     unless (null restoredSlippages) $
         putStrLn
             ( printf
@@ -12198,6 +12246,9 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
                 , botRestoredSlippages = restoredSlippages
                 , botTrades = restoredTrades
                 , botCloseTimingSamples = restoredCloseTimingSamples
+                , botRankedAuthority = rankedAuthority
+                , botIntervalStudies = restoredIntervalStudies
+                , botCandleDecision = candleDecisionForBot argsStartSignal startPos0 startupNeuralGovernorFeatures
                 , botNeuralGovernorState = restoredNeuralGovernorState
                 , botPerfStats = restoredPerfStats
                 , botAdjustments = restoredAdjustments
@@ -14757,6 +14808,130 @@ makeCoinbaseEnv args = do
     apiPassphrase <- resolveEnv "COINBASE_API_PASSPHRASE" (argCoinbaseApiPassphrase args)
     newCoinbaseEnv (BS.pack <$> apiKey) (BS.pack <$> apiSecret) (BS.pack <$> apiPassphrase)
 
+-- The supervisor nominates one eligible combo per symbol. An open position
+-- retains its original executor and brackets while the winner owns signal intent.
+setRankedAuthority :: BotState -> Maybe TopCombo -> IO ()
+setRankedAuthority st candidate = do
+    now <- getTimestampMs
+    atomicModifyIORef' (botRankedAuthority st) $ \old ->
+        let next = do
+                combo <- candidate
+                let same = maybe False ((== topComboUuid combo) . topComboUuid . authorityCombo) old
+                if same then fmap (\a -> a{authorityCombo = combo}) old else Just (RankedAuthority combo now Nothing)
+         in (next, ())
+
+refreshRankedVote :: TopCombosBacktestCtx -> BotState -> IO ()
+refreshRankedVote ctx st = do
+    current <- readIORef (botRankedAuthority st)
+    now <- getTimestampMs
+    for_ current $ \authority -> do
+        let combo = authorityCombo authority
+            uuid = topComboUuid combo
+            expired = maybe True ((<= now) . rvExpires) (authorityVote authority)
+        when (Just uuid /= botComboUuid st && expired && vectorLastOr 0 (botPositions st) /= 0) $ do
+            result <- trySync $ do
+                args <- either (throwIO . userError) pure (applyTopComboForStart (botArgs st) combo >>= validateApiComputeLimits (tcbcLimits ctx))
+                (series, env) <- loadPrices (tcbcOps ctx) args
+                either (throwIO . userError) pure (validateApiComputeLimitsAfterLoad (tcbcLimits ctx) args series)
+                let next = nextMarketOpenTime (argInterval args)
+                close <- maybe (throwIO (userError "Missing ranked candle timestamp")) pure (psOpenTimes series >>= lastMaybe >>= next)
+                end <- maybe (throwIO (userError "Invalid ranked candle interval")) pure (next close)
+                if close > now || now >= end
+                    then pure Nothing
+                    else do
+                        sig <- computeLatestSignalFromSeries args series env
+                        let target side = desiredPositionForSignalWithVolConf (lsVolConfBehavior sig) (argPositioning args) side (lsChosenDir sig) (lsCloseDir sig)
+                        pure (Just (RankedVote close end (target 1) (target (-1))))
+            let vote = fromRight Nothing (result :: Either SomeException (Maybe RankedVote))
+                publish a
+                    | topComboUuid (authorityCombo a) == uuid && authoritySince a == authoritySince authority = a{authorityVote = vote}
+                    | otherwise = a
+            atomicModifyIORef' (botRankedAuthority st) (\a -> (fmap publish a, ()))
+
+rankedPositionIntent :: Maybe Text -> Maybe RankedAuthority -> Int64 -> Int64 -> Int -> Maybe (Int, String)
+rankedPositionIntent runningUuid selected candleEnd now position = do
+    authority <- selected
+    let combo = authorityCombo authority
+        uuid = topComboUuid combo
+        label = "rank=" ++ maybe "unranked" show (tcRank combo) ++ " combo=" ++ T.unpack uuid
+        hold = (position, "HOLD (waiting for ranked combo) " ++ label)
+    if Just uuid == runningUuid
+        then Nothing
+        else Just $
+            case authorityVote authority >>= rankedExitTarget (authoritySince authority) candleEnd now position of
+                Just target -> (target, (if target == position then "HOLD" else "EXIT") ++ " (ranked combo) " ++ label)
+                Nothing -> hold
+
+-- Other intervals are shadow studies, each with its own model and cursor.
+-- Their inputs describe the previous closed bar, independently of the live
+-- strategy, position and account state at the time of a catch-up fetch.
+studyCandleFeatures :: Args -> String -> Kline -> NeuralGovernorFeatures
+studyCandleFeatures args sym bar =
+    NeuralGovernorFeatures
+        { ngfVolatility = Just ((kHigh bar - kLow bar) / kClose bar * sqrt (periodsPerYear args))
+        , ngfConfidence = Nothing
+        , ngfTrendProbability = Nothing
+        , ngfMeanReversionProbability = Nothing
+        , ngfHighVolProbability = Nothing
+        , ngfDrawdown = 0
+        , ngfLossStreak = 0
+        , ngfRollingLoss = Nothing
+        , ngfDirection = 0
+        , ngfBasePositionSize = argMaxPositionSize args
+        , ngfMarketGovernorMultiplier = 1
+        , ngfMarketGovernorBlocked = False
+        , ngfSymbolFeature = neuralGovernorTextFeature sym
+        , ngfMethodFeature = neuralGovernorTextFeature (methodCode (argMethod args))
+        , ngfIntervalFeature = neuralGovernorTextFeature (argInterval args)
+        }
+
+advanceIntervalStudy :: NeuralGovernorConfig -> Args -> String -> IntervalStudy -> [Kline] -> IntervalStudy
+advanceIntervalStudy cfg args sym study bars =
+    let observe result (previous, current) =
+            let features = studyCandleFeatures args sym previous
+                ctx = candleDecisionForBot args 0 features
+                state = neuralGovernorObserveCandle cfg (studyState result) ctx (kOpenTime current) (kClose previous) (kClose current)
+                upcoming = studyCandleFeatures args sym current
+                score side = ngdScore (neuralGovernorDecide cfg state upcoming{ngfDirection = side})
+                actions = [("flat", 0), ("long", 1)] ++ [("short", -1) | cdcAllowShort ctx]
+             in IntervalStudy state (M.fromList [(name, score side) | (name, side) <- actions]) Nothing
+     in foldl' observe study (zip bars (drop 1 bars))
+
+studyBotIntervals :: MVar BotState -> IORef (M.Map String IntervalStudy) -> IO ()
+studyBotIntervals stVar studiesRef = forever $ do
+    st <- readMVar stVar
+    let base = botArgs st
+        cfg = bsNeuralGovernorConfig (botSettings st)
+        env = botEnv st
+        sym = botSymbol st
+    when (ngcEnabled cfg) $ forM_ (filter (/= argInterval base) binanceIntervals) $ \interval -> do
+        now <- getTimestampMs
+        studies <- readIORef studiesRef
+        let study = M.findWithDefault (IntervalStudy (initNeuralGovernorState cfg) M.empty Nothing) interval studies
+            cursor = cfOpenTime <$> ngsLastCandle (studyState study)
+            next = nextMarketOpenTime interval
+            due = cursor >>= next >>= next
+            args = base{argInterval = interval, argPeriodsPerYear = Nothing}
+        when (maybe True (<= now) due) $ do
+            -- Include the cursor candle to construct the first prior feature
+            -- vector. Bound each catch-up page so other intervals get a turn.
+            fetched <- trySync $ case cursor of
+                Nothing -> fetchKlines env sym interval 2
+                Just start ->
+                    let width = fromIntegral (fromMaybe 60 (parseIntervalSeconds interval)) * 1000
+                     in fetchKlinesBetween env sym interval start (min now (start + 64 * width))
+            let result = case fetched of
+                    Left err -> study{studyError = Just (displayException (err :: SomeException))}
+                    Right bars
+                        | length bars < 2 -> study{studyError = Just "Waiting for two consecutive closed candles."}
+                        | Just start <- cursor
+                        , Just first <- listToMaybe bars
+                        , kOpenTime first /= start ->
+                            study{studyError = Just "Missing cursor candle in interval history."}
+                        | otherwise -> advanceIntervalStudy cfg args sym study bars
+            atomicModifyIORef' studiesRef (\m -> (M.insert interval result m, ()))
+    threadDelay 15000000
+
 botLoop :: Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> Maybe FilePath -> TopCombosBacktestCtx -> BotController -> MVar BotState -> MVar () -> Maybe (MVar (Maybe BotOptimizerUpdate)) -> IO ()
 botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stopSig mOptimizerPending = do
     tid <- myThreadId
@@ -14764,6 +14939,7 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
     statusLogIntervalMs <- botStatusLogIntervalMsFromEnv
     lastStatusLogRef <- newIORef 0
     st0 <- readMVar stVar
+    intervalStudies <- newIORef (botIntervalStudies st0)
     now0 <- getTimestampMs
     botStatusLogMaybe mOps True st0
     writeIORef lastStatusLogRef now0
@@ -14792,8 +14968,10 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
                                     _ <- swapMVar stVar st1
                                     persistBotStatusMaybe mBotStateDir st1
                                     pure ()
-                    st <- readMVar stVar
-                    let env = botEnv st
+                    currentState <- readMVar stVar
+                    studies <- readIORef intervalStudies
+                    let st = currentState{botIntervalStudies = studies}
+                        env = botEnv st
                         sym = botSymbol st
                         pollSec = bsPollSeconds (botSettings st)
                     t0 <- getTimestampMs
@@ -14910,7 +15088,7 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
                             _ -> pure mrt
                     Nothing -> pure mrt
 
-    loop `finally` cleanup
+    bracket (forkIO (studyBotIntervals stVar intervalStudies)) killThread (const loop) `finally` cleanup
 
 {- | Reconcile the bot's local position with the exchange before processing a
 bar. Outside of order placement nothing else compares local state with the
@@ -15319,7 +15497,12 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
             Right sig -> pure sig
     latest0Raw <- applyPredictionMarketHerdMaybe argsSignal (Just (botSymbol st)) latest0Base
 
-    let nan = 0 / 0 :: Double
+    void (timeout (15 * 1000000) (refreshRankedVote topCombosCtx st))
+    authority <- readIORef (botRankedAuthority st)
+    decisionTime <- getTimestampMs
+    let candleEnd = fromMaybe openTimeNew (nextMarketOpenTime (argInterval args) openTimeNew)
+        rankedIntent = rankedPositionIntent (botComboUuid st) authority candleEnd decisionTime prevPos
+        nan = 0 / 0 :: Double
         methodRuntime = runtimeMethod (argMethod argsSignal)
         methodPredNext = fromMaybe nan (lsSizingNext latest0Raw)
         (kalPredNext, lstmPredNext) =
@@ -15333,7 +15516,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
         -- Stateful decision:
         -- - Entry uses the open-threshold signal.
         -- - Holds use the close-threshold direction when the open signal is neutral.
-        desiredPosSignal =
+        ownerTarget =
             desiredPositionForSignalWithVolConf
                 (lsVolConfBehavior latest0Raw)
                 (argPositioning args)
@@ -15341,9 +15524,10 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 (lsChosenDir latest0Raw)
                 (lsCloseDir latest0Raw)
 
+        desiredPosSignal = maybe ownerTarget fst rankedIntent
         -- If we decide to exit (open/close signal neutral/opposite), force chosenDir to the exit side
         -- so a closing order can be placed when trading is enabled.
-        latest0 =
+        ownerSignal =
             case (prevPos, desiredPosSignal) of
                 (1, 0) ->
                     if lsChosenDir latest0Raw /= Just (-1)
@@ -15354,6 +15538,9 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                         then latest0Raw{lsChosenDir = Just 1, lsAction = "FLAT (close)"}
                         else latest0Raw
                 _ -> latest0Raw
+        latest0 = case rankedIntent of
+            Nothing -> ownerSignal
+            Just (target, message) -> ownerSignal{lsAction = message, lsChosenDir = orderDirectionForTransition prevPos target}
 
         volPerBar =
             case lsVolatility latest0Raw of
@@ -15721,6 +15908,13 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 latest2
         marketGovernorReasonMaybe = marketGovernorFreshEntryBlockReason marketGovernor
         latest2GovernorSized = applyMarketGovernorSizing marketGovernor latest2
+        -- The previous decision's inputs are frozen. A failed bar may have
+        -- advanced the poll cursor without appending a price, so check the
+        -- price series timestamp before attributing this candle's return.
+        candleTrainedState =
+            case marketDataContinuationIssue (argInterval args) (V.last (botOpenTimes st)) [openTimeNew] of
+                Nothing -> neuralGovernorObserveCandle (bsNeuralGovernorConfig settings) (botNeuralGovernorState st) (botCandleDecision st) openTimeNew prevPrice priceNew
+                Just _ -> botNeuralGovernorState st
         (neuralGovernorFeatures, neuralGovernorDecision) =
             neuralGovernorDecisionForBot
                 args
@@ -15730,7 +15924,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 (botLossStreak st)
                 marketGovernor
                 latest2GovernorSized
-                (botNeuralGovernorState st)
+                candleTrainedState
         neuralGovernorHoldContext =
             if prevPos == 0
                 then latest2GovernorSized
@@ -15749,7 +15943,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 (botLossStreak st)
                 marketGovernor
                 neuralGovernorHoldContext
-                (botNeuralGovernorState st)
+                candleTrainedState
         latest2NeuralSized = applyNeuralGovernorSizing neuralGovernorDecision latest2GovernorSized
         entrySizeForExposure = entryScaleForSignal args (beMarket (botEnv st)) latest2NeuralSized
         desiredSize =
@@ -16305,10 +16499,10 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 (Just tr, Just pending) ->
                     neuralGovernorObserveTrade
                         (bsNeuralGovernorConfig settings)
-                        (botNeuralGovernorState st)
+                        candleTrainedState
                         pending
                         (trReturn tr)
-                _ -> botNeuralGovernorState st
+                _ -> candleTrainedState
         (perfStatsNext, adjustmentsNext, lossStreakNext, lossStreakTriggered) =
             case mNewTrade of
                 Nothing -> (botPerfStats st, botAdjustments st, botLossStreak st, False)
@@ -16434,6 +16628,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 , botOrders = orders2
                 , botTrades = trades2
                 , botCloseTimingSamples = closeTimingSamples2
+                , botCandleDecision = candleDecisionForBot args prevPos neuralGovernorFeatures
                 , botNeuralGovernorState = neuralGovernorStateNext
                 , botPerfStats = perfStatsNext
                 , botAdjustments = adjustmentsNext
@@ -22012,11 +22207,10 @@ topComboRankKey combo =
         eq' = if isNaN eq || isInfinite eq then 0 else eq
      in (negate (topComboAnnualizedReturn combo), negate score', negate eq', rank)
 
-topComboTradePriorityKey :: TopCombo -> (Double, Int, Double, Double, Int)
+topComboTradePriorityKey :: TopCombo -> ((Bool, Int), Double, Int, Double, Double, Text)
 topComboTradePriorityKey combo =
-    let trades = negate (topComboTradeCount combo)
-        (ann, score, eq, rank) = topComboRankKey combo
-     in (ann, trades, score, eq, rank)
+    let (ann, score, eq, _) = topComboRankKey combo
+     in (leaderboardRankPriority (tcRank combo), ann, negate (topComboTradeCount combo), score, eq, topComboUuid combo)
 
 topComboMatchesSymbol :: String -> Maybe String -> TopCombo -> Bool
 topComboMatchesSymbol symRaw mInterval combo =
@@ -37452,6 +37646,10 @@ validateLoadedPriceSeries args label requireContinuity requireFreshness series =
     when requireContinuity $
         case parseIntervalSeconds (argInterval args) of
             Nothing -> throwIO (userError (label ++ " invalid interval: " ++ show (argInterval args)))
+            Just _
+                | argInterval args == "1M"
+                , first : rest <- bars ->
+                    for_ (marketDataContinuationIssue "1M" (msbOpenTimeMs first) (map msbOpenTimeMs rest)) (throwIO . userError)
             Just sec ->
                 case validateMarketSeriesContinuity label (fromIntegral sec * 1000) bars of
                     Left err -> throwIO (userError err)

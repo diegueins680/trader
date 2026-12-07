@@ -4,6 +4,7 @@ module Trader.MarketDataIntegrity (
     marketDataFreshness,
     marketDataStaleReason,
     marketDataContinuationIssue,
+    nextMarketOpenTime,
     normalizeClosedMarketSeries,
     validateMarketSeriesBars,
     validateMarketSeriesContinuity,
@@ -14,6 +15,9 @@ import Data.Foldable (traverse_)
 import Data.Int (Int64)
 import Data.List (isPrefixOf, sortOn)
 import Data.Maybe (catMaybes)
+import Data.Time.Calendar (addGregorianMonthsClip)
+import Data.Time.Clock (UTCTime (..))
+import Data.Time.Clock.POSIX (posixSecondsToUTCTime, utcTimeToPOSIXSeconds)
 import Trader.Duration (parseIntervalSeconds)
 
 data MarketDataFreshness = MarketDataFreshness
@@ -38,7 +42,7 @@ data MarketSeriesBar = MarketSeriesBar
 marketDataFreshness :: String -> Int64 -> Int64 -> Maybe MarketDataFreshness
 marketDataFreshness interval nowMs lastOpenTimeMs = do
     intervalMs <- intervalMsFrom interval
-    lastCloseTimeMs <- checkedAddInt64 lastOpenTimeMs intervalMs
+    lastCloseTimeMs <- nextMarketOpenTime interval lastOpenTimeMs
     ageMs <- checkedSubtractInt64 nowMs lastCloseTimeMs
     pure
         MarketDataFreshness
@@ -68,7 +72,18 @@ marketDataStaleReason interval nowMs lastOpenTimeMs =
                             )
                     | otherwise -> Nothing
 
+-- Binance month candles follow the UTC calendar.
+nextMarketOpenTime :: String -> Int64 -> Maybe Int64
+nextMarketOpenTime "1M" ms =
+    let utc = posixSecondsToUTCTime (fromIntegral ms / 1000)
+        next = utc{utctDay = addGregorianMonthsClip 1 (utctDay utc)}
+     in integerToInt64 (round (utcTimeToPOSIXSeconds next * 1000))
+nextMarketOpenTime interval ms = intervalMsFrom interval >>= checkedAddInt64 ms
+
 marketDataContinuationIssue :: String -> Int64 -> [Int64] -> Maybe String
+marketDataContinuationIssue "1M" previous (actual : rest)
+    | nextMarketOpenTime "1M" previous == Just actual = marketDataContinuationIssue "1M" actual rest
+    | otherwise = Just ("MARKET_DATA_GAP monthly candle after openTimeMs=" ++ show previous ++ " actualOpenTimeMs=" ++ show actual)
 marketDataContinuationIssue interval lastOpenTimeMs openTimeMs =
     case intervalMsFrom interval of
         Nothing -> Just (invalidIntervalReason interval)
