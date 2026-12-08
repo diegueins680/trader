@@ -389,7 +389,7 @@
       "scope": "every Haskell module under haskell/app: no exception-capturing combinator is imported outside Trader.App.AsyncSafe and the async-filtering BacktestGate; the compiler rejects any other capture",
       "sites": {
         "catchSync": 4,
-        "trySync": 205
+        "trySync": 207
       },
       "status": "exhaustively_checked"
     }
