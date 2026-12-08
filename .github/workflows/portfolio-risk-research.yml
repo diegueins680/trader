@@ -1,0 +1,47 @@
+name: Portfolio risk research qualification
+
+on:
+  pull_request:
+    paths:
+      - 'haskell/research/**'
+      - 'haskell/test/PortfolioRisk*.hs'
+      - 'haskell/app/Trader/PortfolioSelection.hs'
+      - 'scripts/research/portfolio_risk_*'
+      - 'scripts/formal/requirements.txt'
+      - 'research-notes/registrations/portfolio-risk-v1.json'
+      - 'formal/research/portfolio-risk-v1-contract.md'
+      - '.github/workflows/portfolio-risk-research.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  portfolio-risk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13.3"
+      - uses: haskell/ghcup-setup@v1
+        with:
+          ghc: "9.4.8"
+          cabal: "3.12.1.0"
+      - name: Install pinned solver dependencies
+        run: >-
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/formal/requirements.txt
+      - name: Check scoped exact-real lemmas and grid model
+        run: python3 scripts/research/portfolio_risk_proof_v1.py
+      - name: Check prospective collector syntax
+        run: python3 -m py_compile scripts/research/portfolio_risk_capture_v1.py
+      - name: Build isolated research executable
+        working-directory: haskell/research
+        run: |
+          cabal update
+          cabal build exe:portfolio-risk-v1
+      - name: Run isolated regression and historical oracle suite
+        working-directory: haskell/research
+        run: cabal test portfolio-risk-v1-tests --test-show-details=direct
