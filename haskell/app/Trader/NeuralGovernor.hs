@@ -1,6 +1,8 @@
 {-# LANGUAGE OverloadedStrings #-}
 
 module Trader.NeuralGovernor (
+    CandleDecisionContext (..),
+    CandleFeedback (..),
     NeuralGovernorConfig (..),
     NeuralGovernorDecision (..),
     NeuralGovernorFeatures (..),
@@ -14,6 +16,7 @@ module Trader.NeuralGovernor (
     neuralGovernorEnsureState,
     neuralGovernorFeatureCount,
     neuralGovernorHoldReason,
+    neuralGovernorObserveCandle,
     neuralGovernorObserveTrade,
     neuralGovernorOpenBlockReason,
     neuralGovernorCounterfactualAdvantage,
@@ -35,7 +38,8 @@ import Data.Aeson (
     (.=),
  )
 import Data.Char (ord, toLower)
-import Data.List (foldl')
+import Data.Int (Int64)
+import Data.List (foldl', transpose, unzip4)
 import Data.Maybe (isJust, isNothing)
 import System.Random (mkStdGen, randomRs)
 
@@ -107,6 +111,25 @@ data NeuralGovernorModel = NeuralGovernorModel
     }
     deriving (Eq, Show)
 
+-- Captured when deciding, before the next candle is observed.
+data CandleDecisionContext = CandleDecisionContext
+    { cdcFeatures :: !NeuralGovernorFeatures
+    , cdcStartingPosition :: !Int
+    , cdcAllowShort :: !Bool
+    , cdcSwitchCost :: !Double
+    , cdcFundingPerBar :: !Double
+    , cdcFundingBySide :: !Bool
+    }
+    deriving (Eq, Show)
+
+data CandleFeedback = CandleFeedback
+    { cfOpenTime :: !Int64
+    , cfFlat :: !Double
+    , cfLong :: !Double
+    , cfShort :: !(Maybe Double)
+    }
+    deriving (Eq, Show)
+
 data NeuralGovernorState = NeuralGovernorState
     { ngsModel :: !NeuralGovernorModel
     , ngsLastReward :: !(Maybe Double)
@@ -115,6 +138,8 @@ data NeuralGovernorState = NeuralGovernorState
     , ngsCounterfactualReturn :: !Double
     , ngsPromotedAtEvaluation :: !(Maybe Int)
     , ngsPromotionAdvantage :: !Double
+    , ngsCandleCount :: !Int
+    , ngsLastCandle :: !(Maybe CandleFeedback)
     , ngsRolledBack :: !Bool
     }
     deriving (Eq, Show)
@@ -181,6 +206,8 @@ initNeuralGovernorState cfg0 =
             , ngsCounterfactualReturn = 0
             , ngsPromotedAtEvaluation = Nothing
             , ngsPromotionAdvantage = 0
+            , ngsCandleCount = 0
+            , ngsLastCandle = Nothing
             , ngsRolledBack = False
             }
 
@@ -239,6 +266,41 @@ neuralGovernorDecide cfg0 state0 features =
                 if ngfMarketGovernorBlocked features || not ready
                     then mkDecision cfg state False False promoted examples score 1 Nothing Nothing reason []
                     else mkDecision cfg state True enforced promoted examples score multiplier openBlockReason holdReason reason []
+
+-- Rank fixed-size target positions by close-to-close return net of turnover
+-- and carry. The midpoint centers the two extremes on opposite sides of zero.
+neuralGovernorObserveCandle ::
+    NeuralGovernorConfig -> NeuralGovernorState -> CandleDecisionContext -> Int64 -> Double -> Double -> NeuralGovernorState
+neuralGovernorObserveCandle cfg0 state0 ctx openTime prevClose close
+    | not (ngcEnabled cfg0) = state0
+    | maybe False ((>= openTime) . cfOpenTime) (ngsLastCandle state) = state
+    | not (all isFiniteDouble [prevClose, close, cost, funding]) || min prevClose close <= 0 || cost < 0 = state
+    | not (all (isFiniteDouble . snd) outcomes) = state
+    | otherwise =
+        let netReturns = map snd outcomes
+            midpoint = maximum netReturns / 2 + minimum netReturns / 2
+            examples =
+                [ (featureVector ((cdcFeatures ctx){ngfDirection = direction}), reward)
+                | (direction, net) <- outcomes
+                , Just reward <- [neuralGovernorReward cfg (net - midpoint)]
+                ]
+         in state
+                { ngsModel = trainBatch cfg (ngsModel state) examples
+                , ngsCandleCount = ngsCandleCount state + 1
+                , ngsLastCandle = Just feedback
+                }
+  where
+    cfg = sanitizeConfig cfg0
+    state = neuralGovernorEnsureState cfg state0
+    cost = cdcSwitchCost ctx
+    funding = cdcFundingPerBar ctx
+    netReturn direction =
+        let turnover = abs (direction - cdcStartingPosition ctx)
+            carry = if cdcFundingBySide ctx then direction else abs direction
+         in fromIntegral direction * (close / prevClose - 1) - fromIntegral turnover * cost - fromIntegral carry * funding
+    shortReturn = if cdcAllowShort ctx then Just (netReturn (-1)) else Nothing
+    feedback = CandleFeedback openTime (netReturn 0) (netReturn 1) shortReturn
+    outcomes = [(0, cfFlat feedback), (1, cfLong feedback)] ++ [(-1, net) | Just net <- [shortReturn]]
 
 neuralGovernorObserveTrade ::
     NeuralGovernorConfig ->
@@ -500,38 +562,31 @@ forwardRaw model x =
      in (a1, finiteOr 0 yRaw)
 
 trainOne :: NeuralGovernorConfig -> NeuralGovernorModel -> [Double] -> Double -> NeuralGovernorModel
-trainOne cfg model feats target0 =
-    let lr = ngcLearningRate cfg
-        l2 = ngcL2 cfg
-        x = sanitizeFeatures (ngmInputDim model) feats
-        (a1, yRaw) = forwardRaw model x
-        target = clamp (negate (ngcRewardClip cfg)) (ngcRewardClip cfg) target0
-        err = clipGrad cfg (yRaw - target)
-        delta1 =
-            [ clipGrad cfg (err * w2 * tanhDeriv a)
-            | (w2, a) <- zip (ngmW2 model) a1
-            ]
-        w2' =
-            [ finiteOr old (old - lr * clipGrad cfg (err * a + l2 * old))
-            | (old, a) <- zip (ngmW2 model) a1
-            ]
-        b2' = finiteOr (ngmB2 model) (ngmB2 model - lr * clipGrad cfg err)
-        w1' =
-            [ [ finiteOr old (old - lr * clipGrad cfg (d1 * xi + l2 * old))
-              | (old, xi) <- zip row x
-              ]
-            | (row, d1) <- zip (ngmW1 model) delta1
-            ]
-        b1' =
-            [ finiteOr old (old - lr * clipGrad cfg d1)
-            | (old, d1) <- zip (ngmB1 model) delta1
-            ]
+trainOne cfg model feats target =
+    (trainBatch cfg model [(feats, target)]){ngmExamples = ngmExamples model + 1}
+
+-- All action gradients see the same weights. Keep the trade warmup counter
+-- separate from the number of hypothetical actions in a candle.
+trainBatch :: NeuralGovernorConfig -> NeuralGovernorModel -> [([Double], Double)] -> NeuralGovernorModel
+trainBatch _ model [] = model
+trainBatch cfg model examples =
+    let backward (feats, target0) =
+            let x = sanitizeFeatures (ngmInputDim model) feats
+                (hidden, prediction) = forwardRaw model x
+                target = clamp (negate (ngcRewardClip cfg)) (ngcRewardClip cfg) target0
+                err = clipGrad cfg (prediction - target)
+                delta = zipWith (\w a -> clipGrad cfg (err * w * tanhDeriv a)) (ngmW2 model) hidden
+             in (map (\d -> map (* d) x) delta, delta, map (* err) hidden, err)
+        (w1, b1, w2, b2) = unzip4 (map backward examples)
+        update penalty old gradients =
+            let mean = sum gradients / fromIntegral (length examples)
+             in finiteOr old (old - ngcLearningRate cfg * clipGrad cfg (mean + penalty * old))
+        weights = zipWith (update (ngcL2 cfg))
      in model
-            { ngmExamples = ngmExamples model + 1
-            , ngmW1 = w1'
-            , ngmB1 = b1'
-            , ngmW2 = w2'
-            , ngmB2 = b2'
+            { ngmW1 = zipWith weights (ngmW1 model) (map transpose (transpose w1))
+            , ngmB1 = zipWith (update 0) (ngmB1 model) (transpose b1)
+            , ngmW2 = weights (ngmW2 model) (transpose w2)
+            , ngmB2 = update 0 (ngmB2 model) b2
             }
 
 modelFinite :: NeuralGovernorModel -> Bool
@@ -746,6 +801,23 @@ instance FromJSON NeuralGovernorModel where
                 <*> o .: "w2"
                 <*> o .: "b2"
 
+instance ToJSON CandleFeedback where
+    toJSON f =
+        let actions = [("flat" :: String, cfFlat f), ("long", cfLong f)] ++ [("short", r) | Just r <- [cfShort f]]
+            winners extreme = [name | (name, r) <- actions, r == extreme (map snd actions)]
+         in object
+                [ "openTime" .= cfOpenTime f
+                , "flat" .= cfFlat f
+                , "long" .= cfLong f
+                , "short" .= cfShort f
+                , "best" .= winners maximum
+                , "worst" .= winners minimum
+                ]
+
+instance FromJSON CandleFeedback where
+    parseJSON = withObject "CandleFeedback" $ \o ->
+        CandleFeedback <$> o .: "openTime" <*> o .: "flat" <*> o .: "long" <*> o .:? "short"
+
 instance ToJSON NeuralGovernorState where
     toJSON state =
         object
@@ -756,6 +828,8 @@ instance ToJSON NeuralGovernorState where
             , "counterfactualReturn" .= ngsCounterfactualReturn state
             , "promotedAtEvaluation" .= ngsPromotedAtEvaluation state
             , "promotionAdvantage" .= ngsPromotionAdvantage state
+            , "candleCount" .= ngsCandleCount state
+            , "lastCandle" .= ngsLastCandle state
             , "rolledBack" .= ngsRolledBack state
             ]
 
@@ -770,6 +844,8 @@ instance FromJSON NeuralGovernorState where
                 <*> o .:? "counterfactualReturn" .!= 0
                 <*> o .:? "promotedAtEvaluation"
                 <*> o .:? "promotionAdvantage" .!= 0
+                <*> o .:? "candleCount" .!= 0
+                <*> o .:? "lastCandle"
                 <*> o .:? "rolledBack" .!= False
 
 instance ToJSON NeuralGovernorDecision where

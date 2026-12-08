@@ -43,6 +43,7 @@ await attempt("ready", () => request("/ready"));
 result.configuration = Object.fromEntries([
   "TRADER_SERVER_ROLE", "TRADER_BOT_TRADE", "TRADER_BINANCE_LIVE", "TRADER_BOT_AUTOSTART",
   "TRADER_OPTIMIZER_ENABLED", "TRADER_OPTIMIZER_EVERY_SEC", "TRADER_OPTIMIZER_TIMEOUT_SEC",
+  "TRADER_BOT_NEURAL_GOVERNOR_ENABLED", "TRADER_BOT_NEURAL_GOVERNOR_ROLLOUT_MODE",
   "TRADER_OPTIMIZER_TRIALS", "TRADER_OPTIMIZER_OBJECTIVE", "TRADER_OPTIMIZER_TRIAL_HEAP_CAP",
   "TRADER_TOP_COMBOS_BACKTEST_ENABLED", "TRADER_TOP_COMBOS_SYNC_EVERY_SEC",
   "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP", "TRADER_BOT_MAX_GROSS_EXPOSURE", "TRADER_BOT_SYMBOLS", "TRADER_PORTFOLIO_AUTO_GRADUATE_STARTED_AT_MS",
@@ -56,6 +57,13 @@ await attempt("fleet", async () => {
     bots: bots.map(bot => ({
       symbol: bot.symbol, running: bot.running, live: bot.live, interval: bot.interval,
       tradeEnabled: bot.settings?.tradeEnabled, protectionOrders: bot.settings?.protectionOrders,
+      learning: bot.neuralGovernor ? {
+        enabled: bot.neuralGovernor.enabled,
+        rolloutMode: bot.neuralGovernor.rolloutMode,
+        tradingIntervalCandles: bot.neuralGovernor.state?.candleCount ?? null,
+        shadowCandles: Object.fromEntries(Object.entries(bot.intervalLearning ?? {})
+          .map(([interval, study]) => [interval, study.studyState?.candleCount ?? 0])),
+      } : null,
       halted: bot.halted, error: bot.error ? safeText(bot.error) : null,
       updatedAtMs: bot.updatedAtMs, polledAtMs: bot.polledAtMs, position: bot.positions?.at(-1),
       activeUuid: bot.performance?.closeTiming?.comboUuid,

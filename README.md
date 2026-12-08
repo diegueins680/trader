@@ -914,9 +914,18 @@ The online neural governor is separated into three rollout modes:
 
 An enforced policy automatically rolls back to non-enforcing behavior when post-promotion counterfactual advantage breaches the configured floor. The current mode, promotion state, rollback state, evaluation count, and advantage are available in `/bot/status` and the UI.
 
+Each running Binance bot with neural learning enabled scores long and flat on every processed closed candle. Futures bots configured for long-short also score short. Each score estimates one reference position’s close-to-close return after turnover costs and configured Futures funding. Switching sides costs two transactions. The governor trains on the previous decision’s features, rewarding the better actions and penalizing the worse ones relative to the midpoint of the best and worst net returns. Tied actions receive the same target. The sample count for promotion still comes from actual trades.
+
+The trading interval uses its starting position before the decision. The other supported Binance intervals, from 1m through calendar 1M, run independent shadow learners for the same symbol. Each compares the alternatives from flat using the preceding candle’s range, and reports its learned scores for the next candle. A new shadow study begins with the latest pair of closed candles and resumes at its saved cursor. In `GET /bot/status`, see `neuralGovernor.state.lastCandle` for the trading interval and `intervalLearning[interval].studyState.lastCandle` for each shadow interval. Each entry reports estimated returns and all tied best and worst actions. `studyScores` contains predictions and `studyError` reports data availability.
+
+For managed live execution, eligible combos for the same symbol compete by published leaderboard rank (1 is highest). Equal or missing ranks use the existing performance criteria and then UUID. The winning combo owns the directional decision, including HOLD. One worker executes orders for the symbol. A flat worker rotates to the winner. While an incumbent manages an open position, it consults the elected combo’s latest valid signal on its own candle closes. An opposite target first closes the incumbent position, with new exposure handled after rotation. Missing or expired winner signals hold the position subject to the existing protective exits and risk rules. The portfolio selector and reviewed UUID allowlist still determine which candidates are eligible.
+
+The managed Hetzner trading fleet enables neural learning in shadow mode. Its operations audit reports each running bot’s effective mode and candle counts by interval.
+
 Core settings:
 
 ```dotenv
+TRADER_BOT_NEURAL_GOVERNOR_ENABLED=true
 TRADER_BOT_NEURAL_GOVERNOR_ROLLOUT_MODE=shadow
 TRADER_BOT_NEURAL_GOVERNOR_PROMOTION_MIN_TRADES=30
 TRADER_BOT_NEURAL_GOVERNOR_PROMOTION_MIN_ADVANTAGE=0.01

@@ -2,9 +2,15 @@ module Trader.Test.NeuralGovernorRollout (
     neuralGovernorRolloutSuite,
 ) where
 
-import Data.Maybe (isJust, isNothing)
+import qualified Data.Aeson as Aeson
+import Data.List (foldl')
+import Data.Maybe (fromMaybe, isJust, isNothing)
 
+import Trader.LiveOrderIntent (RankedVote (..), leaderboardRankPriority, rankedExitTarget)
+import Trader.MarketDataIntegrity (marketDataContinuationIssue, nextMarketOpenTime)
 import Trader.NeuralGovernor (
+    CandleDecisionContext (..),
+    CandleFeedback (..),
     NeuralGovernorConfig (..),
     NeuralGovernorDecision (..),
     NeuralGovernorFeatures (..),
@@ -16,6 +22,7 @@ import Trader.NeuralGovernor (
     neuralGovernorCounterfactualAdvantage,
     neuralGovernorDecide,
     neuralGovernorHoldReason,
+    neuralGovernorObserveCandle,
     neuralGovernorObserveTrade,
     neuralGovernorOpenBlockReason,
     neuralGovernorSizingMultiplier,
@@ -26,6 +33,9 @@ neuralGovernorRolloutSuite =
     [ ("shadow mode reports candidates without changing orders", testShadowDoesNotEnforce)
     , ("observe mode trains without producing policy candidates", testObserveOnly)
     , ("enforce mode promotes only after counterfactual evidence", testPromotionGate)
+    , ("closed candles train action preferences independently of promotion", testCandleLearning)
+    , ("ranked decisions respect candle times and position ownership", testRankedIntent)
+    , ("calendar candles include leap February", testMonthlyCandles)
     , ("enforced policy automatically rolls back after underperformance", testAutomaticRollback)
     ]
 
@@ -126,6 +136,49 @@ testAutomaticRollback = do
     expectTrue "underperformance latches rollback" (ngsRolledBack rolledBackState && ngdRolledBack decisionAfter)
     expectTrue "rolled-back policy is no longer enforced" (not (ngdEnforced decisionAfter))
     expectNear "rollback restores neutral live sizing" 1 (neuralGovernorSizingMultiplier decisionAfter)
+
+testCandleLearning :: IO ()
+testCandleLearning = do
+    let cfg = defaultNeuralGovernorConfig{ngcLearningRate = 0.15}
+        start = initNeuralGovernorState cfg
+        ctx = CandleDecisionContext baseFeatures 0 True 0.001 0.002 True
+        observeBar context close state t = neuralGovernorObserveCandle cfg state context t 100 close
+        first = observeBar ctx 103 start 1
+        trained = foldl' (observeBar ctx 103) start [1 .. 300]
+        score state side = ngdScore (neuralGovernorDecide cfg state baseFeatures{ngfDirection = side})
+        feedback = ngsLastCandle first
+    expectNear "long pays switch and funding" 0.027 (maybe 99 cfLong feedback)
+    expectNear "short receives funding" (-0.029) (fromMaybe 99 (feedback >>= cfShort))
+    expectTrue "flat leads in a falling long-only market" $
+        case ngsLastCandle (observeBar ctx{cdcAllowShort = False} 90 start 1) of
+            Just f -> isNothing (cfShort f) && cfFlat f > cfLong f
+            Nothing -> False
+    expectTrue "a reversal pays twice and holding pays no switch cost" $
+        case ngsLastCandle (observeBar ctx{cdcStartingPosition = 1, cdcFundingPerBar = 0} 100 start 1) of
+            Just f -> cfLong f == 0 && cfFlat f == -0.001 && cfShort f == Just (-0.002)
+            Nothing -> False
+    expectTrue "long and short learn opposite preferences" (score trained 1 > score trained 0 && score trained 0 > score trained (-1))
+    expectTrue "falling candles reverse the learned ordering" $
+        let falling = foldl' (observeBar ctx 97) start [1 .. 300] in score falling (-1) > score falling 1
+    expectTrue "synthetic evidence never counts as completed trades" (ngsCandleCount trained == 300 && ngsEvaluationTrades trained == 0 && ngdExamples (neuralGovernorDecide cfg trained baseFeatures) == 0)
+    expectTrue "repeat and older candles are idempotent" (observeBar ctx 90 first 1 == first && observeBar ctx 90 first 0 == first)
+    expectTrue "invalid and disabled updates leave state intact" (observeBar ctx (0 / 0) first 2 == first && neuralGovernorObserveCandle cfg{ngcEnabled = False} first ctx 2 100 105 == first)
+    expectTrue "snapshot resumes from the same cursor and weights" (Aeson.decode (Aeson.encode first) == Just first)
+
+testRankedIntent :: IO ()
+testRankedIntent = do
+    let vote = RankedVote 100 200 (-1) (-1)
+    expectTrue "rank one wins, absent and invalid ranks sort last" (leaderboardRankPriority (Just 1) < leaderboardRankPriority (Just 2) && leaderboardRankPriority (Just maxBound) < leaderboardRankPriority Nothing && leaderboardRankPriority (Just 0) == leaderboardRankPriority Nothing)
+    expectTrue "opposing winner closes through owner, agreeing winner holds" (rankedExitTarget 90 110 120 1 vote == Just 0 && rankedExitTarget 90 110 120 (-1) vote == Just (-1))
+    expectTrue "no new exposure or stale, future or pre-election decisions" (all isNothing [rankedExitTarget 90 110 120 0 vote, rankedExitTarget 90 95 120 1 vote, rankedExitTarget 90 110 200 1 vote, rankedExitTarget 115 110 120 1 vote])
+
+testMonthlyCandles :: IO ()
+testMonthlyCandles = do
+    let february = 1706745600000
+        march = 1709251200000
+        april = 1711929600000
+    expectTrue "29- and 31-day months" (nextMarketOpenTime "1M" february == Just march && isNothing (marketDataContinuationIssue "1M" february [march, april]))
+    expectTrue "missing month rejected" (isJust (marketDataContinuationIssue "1M" february [april]))
 
 expectTrue :: String -> Bool -> IO ()
 expectTrue label condition =
