@@ -70,6 +70,7 @@ verify_haskell() {
   run_haskell_shell "hlint research"
   run_haskell_shell "bash scripts/ci_smoke.sh"
   run_haskell_shell "cabal test --test-show-details=direct"
+  run_haskell_shell "cabal exec -- runghc -iapp -itest ../scripts/formal/RankedCandleProbe.hs"
 }
 
 verify_web() {

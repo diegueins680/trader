@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Fix candle learning when two distinct returns round to the same midpoint. Exact centering preserves reward signs even for adjacent binary64 returns.
+
 - Live bots teach the neural governor the best and worst cost-adjusted actions after each closed candle, study every supported Binance interval in shadow, and resolve same-symbol combo conflicts using published leaderboard rank. The managed Hetzner trading fleet enables shadow learning and reports per-interval candle counts in the operations audit.
 
 - Trading/Risk: add `TRADER_BOT_MAX_GROSS_EXPOSURE`, an environment setting for the existing fleet-wide `--max-gross-exposure` limit (sum of position sizes across running bots as a fraction of equity; empty or `0` disables it). An entry that would exceed it is held with `MAX_GROSS_EXPOSURE`. When a positive ceiling is configured, an adopted combo's `maxGrossExposure` parameter or a `/bot/start` request can tighten it but can no longer loosen or clear it; without a configured ceiling, behavior is unchanged. The Hetzner Compose file passes the variable through.
