@@ -102,7 +102,9 @@
     "scripts/formal/causal_ope.py",
     "scripts/formal/ope_capacity.py",
     "scripts/formal/causal_ope_successor.py",
-    "scripts/formal/optimizer_numerics.py"
+    "scripts/formal/optimizer_numerics.py",
+    "scripts/formal/RankedCandleProbe.hs",
+    "scripts/formal/verify_ranked_candles.py"
   ],
   "sourceHashes": {
     "haskell/app/Trader/Research/PolicyProposalV1.hs": "81dc03cc64603f77813e9fd03d54f4878845967bdaa06a5d5d7f949cecf1390c",
@@ -113,7 +115,7 @@
     "scripts/formal/verify.py": "d6f34e1b6acc24ff85807ac68965debede6b6399e897f4efe47f1dd1ca33ef84",
     "scripts/formal/test_integrity.py": "9441046a543afd77c7bed20f640515bf8c1647e6d5dbff5656dda2cdd8bd9e4b",
     "formal/research/Conformance.hs": "61f21a31c95f90b302dce54ffd71db505189b04241bdc53cd9bf3f4c0e000603",
-    "scripts/verify.sh": "0f7fda61f89e03259ef6a4361bb98c64074763849bfad5574c1419841cf0c127",
+    "scripts/verify.sh": "b7d139825f895930ea9d5a8d3e36d1f1df1eb95566bf67bac907eaa70f1f29ee",
     "scripts/formal/requirements.txt": "327e1ca98350ec14a9a88c40b498464511daa4667217011d0afcd086a77246bb",
     "research-notes/registrations/sequential-control-screen-v1.json": "4b81ed3a998204c0af39ed7a505bd57b4c581d56d2a260f24444cf16b4304bcb",
     "formal/research/contract.md": "e34ff52a09a9d126f00800a936e1896e08cf461046bfa066eb1df7696a6ea219",
@@ -255,7 +257,7 @@
     "haskell/app/Trader/MarketRisk.hs": "c676b623cda634fe6e4c693735bc9053a855e26059f44cbb94e865eaeb1fc590",
     "haskell/app/Trader/Method.hs": "655913896bba79f07a9b4e8f676ee595e92f14fe949d5a4246e0fece9d53b1a3",
     "haskell/app/Trader/Metrics.hs": "0f9c8893af0964baa45c1b6f5ab0f6834722f417202c782f727741ef11a4bc50",
-    "haskell/app/Trader/NeuralGovernor.hs": "25151adb098879d4d64fda062fc11b3a82a00e816dd7feca31b256fd2b83e492",
+    "haskell/app/Trader/NeuralGovernor.hs": "64b2c745840d4439b7eb178613bcaba7bc5c329ae20c7ac50475704322341f92",
     "haskell/app/Trader/Normalization.hs": "aeb9ca46c07ba57192fe5b5f7eb09ea0df9efbe5fb3d7be2119c64be0d51b9b1",
     "haskell/app/Trader/OnlineStats.hs": "3a449c61fdcbb7d5022a79a04aedcc5fe81315b8d82c099a755752902a94b76b",
     "haskell/app/Trader/Ops/Migrations.hs": "01dc5c5173443017e47ba6a02e129a7ad0f50a6bb4a949d8ef6946e7cc2dd324",
@@ -625,7 +627,9 @@
     "scripts/formal/optimizer_numerics.py": "5f8bef46875d46740fdc22fa2397272bfb469e5eac7c84791c12c71a84f86581",
     "formal/research/optimizer-numerics-contract.md": "5377b9d0f0844c3e7ce49e4552c01f7d3a9ae39be1fc23fae21a247e453fd814",
     "research-notes/registrations/optimizer-numerics-engineering.json": "147a84764c555fa393f8ce5005776c5922802e38d54bd428194535054222ffdc",
-    "formal/research/optimizer-numerics-source.json": "d5595730e110184e5295ccfa90fb424f91cfbd576363b57817274a9b5cb56dcb"
+    "formal/research/optimizer-numerics-source.json": "d5595730e110184e5295ccfa90fb424f91cfbd576363b57817274a9b5cb56dcb",
+    "scripts/formal/RankedCandleProbe.hs": "fc637b7df49900ea487a0bf1be1b7da5d056fa6dedce280b493be96e4312d351",
+    "scripts/formal/verify_ranked_candles.py": "bbbc73b733c4391a7bcb342a54c1b95fbb8fbe251a2f00bc4d750282fe24658d"
   },
   "numpy": "2.3.5",
   "cabalParserLibrary": "3.8.1.0",

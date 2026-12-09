@@ -10,6 +10,7 @@ module Trader.NeuralGovernor (
     NeuralGovernorPendingEntry (..),
     NeuralGovernorRolloutMode (..),
     NeuralGovernorState (..),
+    candleRewardTargets,
     defaultNeuralGovernorConfig,
     initNeuralGovernorState,
     neuralGovernorDecide,
@@ -275,14 +276,11 @@ neuralGovernorObserveCandle cfg0 state0 ctx openTime prevClose close
     | not (ngcEnabled cfg0) = state0
     | maybe False ((>= openTime) . cfOpenTime) (ngsLastCandle state) = state
     | not (all isFiniteDouble [prevClose, close, cost, funding]) || min prevClose close <= 0 || cost < 0 = state
-    | not (all (isFiniteDouble . snd) outcomes) = state
+    | null targets = state
     | otherwise =
-        let netReturns = map snd outcomes
-            midpoint = maximum netReturns / 2 + minimum netReturns / 2
-            examples =
+        let examples =
                 [ (featureVector ((cdcFeatures ctx){ngfDirection = direction}), reward)
-                | (direction, net) <- outcomes
-                , Just reward <- [neuralGovernorReward cfg (net - midpoint)]
+                | (direction, reward) <- targets
                 ]
          in state
                 { ngsModel = trainBatch cfg (ngsModel state) examples
@@ -300,7 +298,28 @@ neuralGovernorObserveCandle cfg0 state0 ctx openTime prevClose close
          in fromIntegral direction * (close / prevClose - 1) - fromIntegral turnover * cost - fromIntegral carry * funding
     shortReturn = if cdcAllowShort ctx then Just (netReturn (-1)) else Nothing
     feedback = CandleFeedback openTime (netReturn 0) (netReturn 1) shortReturn
-    outcomes = [(0, cfFlat feedback), (1, cfLong feedback)] ++ [(-1, net) | Just net <- [shortReturn]]
+    targets = candleRewardTargets cfg feedback
+
+-- Work from the exact values of the reported binary64 returns. Rounding the
+-- midpoint first can make adjacent outcomes indistinguishable from neutral.
+candleRewardTargets :: NeuralGovernorConfig -> CandleFeedback -> [(Int, Double)]
+candleRewardTargets cfg0 feedback
+    | all (isFiniteDouble . snd) outcomes = map target outcomes
+    | otherwise = []
+  where
+    outcomes = [(0, cfFlat feedback), (1, cfLong feedback)] ++ [(-1, net) | Just net <- [cfShort feedback]]
+    cfg = sanitizeConfig cfg0
+    returns = map (toRational . snd) outcomes
+    midpoint = (maximum returns + minimum returns) / 2
+    limit = toRational (ngcRewardClip cfg)
+    penalty = toRational (ngcLossPenaltyScale cfg)
+    -- Smallest positive subnormal for Double, including gradual underflow.
+    smallest = toRational (encodeFloat 1 (fst (floatRange (0 :: Double)) - floatDigits (0 :: Double)) :: Double)
+    target (direction, net) =
+        let delta = toRational net - midpoint
+            weighted = if delta < 0 then delta * penalty else delta
+            magnitude = min limit (max smallest (abs weighted))
+         in (direction, fromRational (signum weighted * magnitude))
 
 neuralGovernorObserveTrade ::
     NeuralGovernorConfig ->

@@ -70,6 +70,7 @@ verify_haskell() {
   run_haskell_shell "hlint research"
   run_haskell_shell "bash scripts/ci_smoke.sh"
   run_haskell_shell "cabal test --test-show-details=direct"
+  run_haskell_shell "cabal exec -- runghc -iapp -itest ../scripts/formal/RankedCandleProbe.hs"
 }
 
 verify_web() {
@@ -99,6 +100,7 @@ verify_formal() {
   require_cmd "$formal_python"
   run_step "formal source lock and module inventory" "$formal_python" "$ROOT_DIR/scripts/check-formal-source-lock.py"
   run_step "formal specification coverage" node "$ROOT_DIR/scripts/verify-formal-specs.mjs"
+  run_step "ranked candle solver checks" "$formal_python" "$ROOT_DIR/scripts/formal/verify_ranked_candles.py" --smt-only
   run_step "proof ledger and model regression tests" "$formal_python" "$ROOT_DIR/scripts/formal/test_integrity.py"
   run_step "SMT, state model and Haskell conformance" "$formal_python" "$ROOT_DIR/scripts/formal/verify.py"
 }

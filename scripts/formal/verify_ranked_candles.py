@@ -1,4 +1,5 @@
-"""Standalone verification of ranked candle rules in deployed commit c3f532ce."""
+"""Standalone verification of ranked candle rules and exact candle reward centering."""
+import argparse
 from hashlib import sha256
 from pathlib import Path
 import subprocess
@@ -9,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = {
     "Main.hs": "0d58ac2b1df2296c61478845c6b45d6265258d81115ed37c05791398f9f2a76c",
     "Trader/LiveOrderIntent.hs": "9cb19958268c700aa2cd9ed63e3dea393baceaa36c8443feb324ac492c34ba5e",
-    "Trader/NeuralGovernor.hs": "25151adb098879d4d64fda062fc11b3a82a00e816dd7feca31b256fd2b83e492",
+    "Trader/NeuralGovernor.hs": "64b2c745840d4439b7eb178613bcaba7bc5c329ae20c7ac50475704322341f92",
     "Trader/BinanceIntervals.hs": "82c7b0e8b1023a2655b3d40f9f43d0f6880c8b4251f989bd30c69a605b88fee8",
 }
 
@@ -35,14 +36,25 @@ def check_reward_targets():
     premises = [lo <= a, a <= b, b <= hi, clip > 0, penalty >= 0]
     midpoint = (lo + hi) / 2
 
+    smallest = z3.RealVal(1) / (2 ** 1074)
+    premises.append(clip >= smallest)
+
     def reward(outcome):
         delta = outcome - midpoint
         raw = z3.If(delta < 0, delta * penalty, delta)
-        return z3.If(raw < -clip, -clip, z3.If(raw > clip, clip, raw))
+        absolute = z3.If(raw < 0, -raw, raw)
+        floored = z3.If(absolute < smallest, smallest, absolute)
+        magnitude = z3.If(floored > clip, clip, floored)
+        return z3.If(raw == 0, 0, z3.If(raw < 0, -magnitude, magnitude))
 
     prove("exact-real reward preserves weak action ordering", premises, reward(a) <= reward(b))
     prove("exact-real distinct extrema have opposite signs", premises + [lo < hi, penalty > 0],
           z3.And(reward(lo) < 0, reward(hi) > 0))
+    prove("distinct extrema survive the subnormal floor", premises + [lo < hi, penalty > 0],
+          z3.And(reward(lo) <= -smallest, reward(hi) >= smallest))
+    # Nearest-even conversion cannot return zero when a representable
+    # nonzero neighbor is strictly closer to the exact magnitude.
+    prove("round-to-nearest excludes zero", [a >= smallest], a - smallest < a)
     prove("tied market outcomes have zero relative target", premises + [lo == hi], reward(a) == 0)
 
 
@@ -61,6 +73,9 @@ def check_shadow_gate():
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--smt-only", action="store_true")
+    args = parser.parse_args()
     for filename, expected in SOURCES.items():
         if sha256((ROOT / "haskell/app" / filename).read_bytes()).hexdigest() != expected:
             raise SystemExit(f"Review the changed implementation before reusing this proof: {filename}")
@@ -68,6 +83,8 @@ def main():
         raise SystemExit("Use the Z3 version pinned in scripts/formal/requirements.txt")
     check_reward_targets()
     check_shadow_gate()
+    if args.smt_only:
+        return
     subprocess.run(["cabal", "exec", "--", "runghc", "-iapp", "-itest",
                     str(Path(__file__).with_name("RankedCandleProbe.hs").resolve())],
                    cwd=ROOT / "haskell", check=True)

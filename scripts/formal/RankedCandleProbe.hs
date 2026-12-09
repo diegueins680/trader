@@ -51,7 +51,14 @@ checkFloatingPoint = do
                 worst = cfFlat f
                 mid = best / 2 + worst / 2
             check "binary64 midpoint witness" (best > worst && neuralGovernorReward cfg (best - mid) == Just 0)
-            putStrLn ("Strict positive reward counterexample (best, worst, best target): " ++ show (best, worst, best - mid))
+            let targets = candleRewardTargets cfg f
+            check "adjacent returns retain their reward signs" (lookup 1 targets > Just 0 && maybe False (< 0) (lookup 0 targets))
+            let tiny = castWord64ToDouble 1
+                extreme = CandleFeedback 1 0 tiny Nothing
+            check "subnormal separation and penalty" (candleRewardTargets cfg{ngcLossPenaltyScale = tiny} extreme == [(0, -tiny), (1, tiny)])
+            check "zero penalty" (candleRewardTargets cfg{ngcLossPenaltyScale = 0} extreme == [(0, 0), (1, tiny)])
+            check "subnormal tie" (candleRewardTargets cfg (CandleFeedback 1 tiny tiny Nothing) == [(0, 0), (1, 0)])
+            check "nonfinite observations" (null (candleRewardTargets cfg (CandleFeedback 1 0 (1 / 0) Nothing)))
 
 main :: IO ()
 main = do
