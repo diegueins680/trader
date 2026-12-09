@@ -190,6 +190,7 @@ def run(record=False, require_complete=False):
     from observation_causality import check_observation
     from bounded_values import check_bounds
     from accounting_reconciliation import check_reconciliation
+    from verify_ranked_candles import check_ranked_candles
     from async_stop import check_async_stop
     from position_ownership import check_position_ownership
     from readiness_epoch import check_readiness_epoch
@@ -360,6 +361,7 @@ def run(record=False, require_complete=False):
     result['smt'].update(result['boundedValues']['smt'])
     result['accountingReconciliation'] = check_reconciliation()
     result['smt'].update(result['accountingReconciliation']['smt'])
+    result['smt'].update(check_ranked_candles())
     result['asyncStop'] = check_async_stop()
     result['positionOwnership'] = check_position_ownership()
     result['readinessEpoch'] = check_readiness_epoch()

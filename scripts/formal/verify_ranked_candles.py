@@ -1,5 +1,4 @@
 """Standalone verification of ranked candle rules and exact candle reward centering."""
-import argparse
 from hashlib import sha256
 from pathlib import Path
 import subprocess
@@ -72,10 +71,7 @@ def check_shadow_gate():
     prove("rolled-back policy cannot enable the enforcement gate", [rolled_back], z3.Not(enforce))
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--smt-only", action="store_true")
-    args = parser.parse_args()
+def check_ranked_candles():
     for filename, expected in SOURCES.items():
         if sha256((ROOT / "haskell/app" / filename).read_bytes()).hexdigest() != expected:
             raise SystemExit(f"Review the changed implementation before reusing this proof: {filename}")
@@ -83,8 +79,11 @@ def main():
         raise SystemExit("Use the Z3 version pinned in scripts/formal/requirements.txt")
     check_reward_targets()
     check_shadow_gate()
-    if args.smt_only:
-        return
+    return {"F-RL-CANDLE-REWARD-SIGN": "unsat"}
+
+
+def main():
+    check_ranked_candles()
     subprocess.run(["cabal", "exec", "--", "runghc", "-iapp", "-itest",
                     str(Path(__file__).with_name("RankedCandleProbe.hs").resolve())],
                    cwd=ROOT / "haskell", check=True)
