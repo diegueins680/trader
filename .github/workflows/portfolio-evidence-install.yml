@@ -1,0 +1,66 @@
+name: Install Hetzner research evidence collector
+on:
+  push:
+    branches: [ops/hetzner-portfolio-evidence]
+    paths:
+      - '.github/workflows/portfolio-evidence-install.yml'
+      - 'deploy/hetzner/portfolio-evidence/**'
+permissions:
+  contents: read
+concurrency: hetzner-portfolio-evidence-install
+env:
+  SOURCE: e6019bea3d26eaff105530ccd48fffcf71d536e1
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: e6019bea3d26eaff105530ccd48fffcf71d536e1
+          path: kernel
+          persist-credentials: false
+      - uses: haskell/ghcup-setup@v1
+        with:
+          ghc: "9.4.8"
+          cabal: "3.12.1.0"
+      - name: Qualify and identify the Linux binary
+        run: |
+          set -euo pipefail
+          mkdir bundle
+          cd kernel/haskell/research
+          cabal update
+          cabal test portfolio-risk-v1-tests --test-show-details=direct
+          cabal build exe:portfolio-risk-v1 --enable-executable-static
+          cp "$(cabal list-bin exe:portfolio-risk-v1 --enable-executable-static)" "$GITHUB_WORKSPACE/bundle/portfolio-risk-v1"
+          cd "$GITHUB_WORKSPACE"
+          cp kernel/scripts/research/portfolio_risk_capture_v1.py bundle/collector.py
+          cp deploy/hetzner/portfolio-evidence/{capture.py,install.sh} bundle/
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib
+          p=pathlib.Path('bundle')
+          files={n:hashlib.sha256((p/n).read_bytes()).hexdigest() for n in ('portfolio-risk-v1','collector.py','capture.py')}
+          manifest={'sourceCommit':os.environ['SOURCE'],'deploymentCommit':os.environ['GITHUB_SHA'],'run':os.environ['GITHUB_RUN_ID'],'ghc':'9.4.8','cabal':'3.12.1.0','sha256':files}
+          (p/'build.json').write_text(json.dumps(manifest,sort_keys=True)+'\n')
+          print(manifest)
+          PY
+      - name: Install only on research, verify locked preflight, enable timer
+        env:
+          SSH_KEY: ${{ secrets.HETZNER_SSH_KEY }}
+          HOST: ${{ secrets.HETZNER_RESEARCH_HOST }}
+          KNOWN_HOSTS: ${{ secrets.HETZNER_RESEARCH_KNOWN_HOSTS }}
+          URL_MAP: ${{ secrets.HETZNER_PORTFOLIO_UPLOAD_MAP }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${HOST:?}" "${KNOWN_HOSTS:?}" "${URL_MAP:?}" "${SSH_KEY:?}"
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"; rm -f bundle/upload-map' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"
+          printf '%s' "$URL_MAP" > bundle/upload-map
+          tar -C bundle -czf "$dir/install.tgz" .
+          ssh -o BatchMode=yes -o ConnectTimeout=12 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" -i "$dir/key" "root@$HOST" 'set -eu; umask 077; stage=$(mktemp -d); trap '\''rm -rf "$stage"'\'' EXIT; tar -xz -C "$stage"; bash "$stage/install.sh" "$stage"' < "$dir/install.tgz"
