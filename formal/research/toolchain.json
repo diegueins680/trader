@@ -629,7 +629,7 @@
     "research-notes/registrations/optimizer-numerics-engineering.json": "147a84764c555fa393f8ce5005776c5922802e38d54bd428194535054222ffdc",
     "formal/research/optimizer-numerics-source.json": "d5595730e110184e5295ccfa90fb424f91cfbd576363b57817274a9b5cb56dcb",
     "scripts/formal/RankedCandleProbe.hs": "fc637b7df49900ea487a0bf1be1b7da5d056fa6dedce280b493be96e4312d351",
-    "scripts/formal/verify_ranked_candles.py": "104aa214c06ca11ad5576e2c231c03a769154d92979be717168fe8aebf75a486"
+    "scripts/formal/verify_ranked_candles.py": "f39db233146e99e22371eea8fdc0dd3b729605939b779c29e30aeef69c974f50"
   },
   "numpy": "2.3.5",
   "cabalParserLibrary": "3.8.1.0",
