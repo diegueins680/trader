@@ -15479,7 +15479,7 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                                 (botOpenEntryPrice ot)
                                                 lastPrice
                                                 size
-                                                (costPerSideTotal args size Nothing)
+                                                (costPerSideTotal args size (volPerBarFromSignal args (botLatestSignal st)))
                                                 lastEq
                                                 (kHigh k)
                                                 (kLow k)
