@@ -2,6 +2,7 @@
 {-# LANGUAGE PatternSynonyms #-}
 
 module Trader.Trading (
+    armedMinExpectancy,
     BacktestCostAttribution (..),
     BacktestResult (..),
     emptyBacktestCostAttribution,
@@ -67,6 +68,7 @@ import Trader.SignalGates (
     signalTrendSmaConfirmedWithConfig,
  )
 import Trader.VolConfGate (
+    VolConfGateBehavior (..),
     VolConfGateCell (..),
     VolConfGateConfig,
     VolConfGatePreset (..),
@@ -381,6 +383,17 @@ protectiveExitReentryLockEvents exitReason =
         Just ExitTrailingStop -> 1
         Just ExitTakeProfit -> 1
         _ -> 0
+
+{- | The minimum-expectancy limit as passed to 'specRiskHalt'. Expectancy is
+'Nothing' while fewer closed trades exist than the lookback; the limit is not
+in force yet, so it is withheld instead of tripping @EXPECTANCY_INVALID@ on
+the first bar (which made any configured limit halt all trading).
+-}
+armedMinExpectancy :: Maybe Double -> Maybe Double -> Maybe Double
+armedMinExpectancy limit expectancy =
+    case expectancy of
+        Nothing -> Nothing
+        Just _ -> limit
 
 exitReasonCode :: ExitReason -> String
 exitReasonCode exitReason =
@@ -2014,7 +2027,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                                 , hiMaxDailyLossLim = maxDailyLossLim
                                                                 , hiMaxWeeklyLossLim = maxWeeklyLossLim
                                                                 , hiMaxDrawdownLim = maxDrawdownLim
-                                                                , hiMinExpectancy = minExpectancy
+                                                                , hiMinExpectancy = armedMinExpectancy minExpectancy expectancy
                                                                 , hiPositionSize = max 0 posSize
                                                                 , hiMaxPositionSizeLim =
                                                                     if positionSizeBoundsOk
@@ -2558,13 +2571,20 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                             then sizeFinal0
                                                             else 0
 
+                                                    -- A HOLD cell carries a zero size multiplier, which would zero the
+                                                    -- desired size and force an exit before the gate behaviour runs.
+                                                    -- HOLD means "no new entry, keep what is held" (the live path does
+                                                    -- this), so a held position survives while the models still want a side.
                                                     (desiredSideVolConf, desiredSizeVolConf) =
-                                                        applyVolConfGateBehavior
-                                                            volConfBehavior
-                                                            posSide
-                                                            posSize
-                                                            desiredSide
-                                                            desiredSize
+                                                        if volConfBehavior == VolConfGateHold && Data.Maybe.isJust posSide && Data.Maybe.isJust desiredSide2
+                                                            then (posSide, posSize)
+                                                            else
+                                                                applyVolConfGateBehavior
+                                                                    volConfBehavior
+                                                                    posSide
+                                                                    posSize
+                                                                    desiredSide
+                                                                    desiredSize
 
                                                     holdForced = Data.Maybe.isJust posSide && desiredSide /= posSide && holdBars < minHoldBars
 
@@ -2666,6 +2686,8 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                             , trFeeCost = tradeFeeCost exitCostIndex eqExitBefore size ot
                                                             }
 
+                                                    -- eqEntry is the equity BEFORE the entry cost is charged, so a
+                                                    -- trade's recorded return is net of both sides' costs.
                                                     openTradeFor side eqEntry baseSize entryFeeCost =
                                                         OpenTrade
                                                             { otEntryIndex = t
@@ -2745,7 +2767,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                                                 , eqEntry
                                                                                 , costTotalsEntry
                                                                                 , changes + 1
-                                                                                , Just (openTradeFor desiredSideFinal' eqEntry baseSizeTarget entryFeeCost)
+                                                                                , Just (openTradeFor desiredSideFinal' equity baseSizeTarget entryFeeCost)
                                                                                 , tradesAcc
                                                                                 )
                                                                         Just _ ->
@@ -2761,7 +2783,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                                                 , eqEntry
                                                                                 , costTotalsEntry
                                                                                 , changes + 2
-                                                                                , Just (openTradeFor desiredSideFinal' eqEntry baseSizeTarget entryFeeCost)
+                                                                                , Just (openTradeFor desiredSideFinal' eqExit baseSizeTarget entryFeeCost)
                                                                                 , tradesAcc1
                                                                                 )
 
@@ -3080,7 +3102,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                                                 , hiMaxDailyLossLim = maxDailyLossLim
                                                                                 , hiMaxWeeklyLossLim = maxWeeklyLossLim
                                                                                 , hiMaxDrawdownLim = maxDrawdownLim
-                                                                                , hiMinExpectancy = minExpectancy
+                                                                                , hiMinExpectancy = armedMinExpectancy minExpectancy expectancyAfter
                                                                                 , hiPositionSize = max 0 posSizeFinal2
                                                                                 , hiMaxPositionSizeLim =
                                                                                     if positionSizeBoundsOk

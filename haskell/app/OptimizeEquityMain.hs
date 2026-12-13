@@ -153,6 +153,7 @@ optimizerArgsParser =
         <*> option auto (long "search-max-wf-sharpe-std" <> value 0.0 <> metavar "FLOAT")
         <*> option auto (long "wf-sharpe-std-score-penalty" <> value 0.05 <> metavar "FLOAT")
         <*> option auto (long "wf-sharpe-trials-haircut" <> value 0.0 <> metavar "FLOAT" <> help "Multiple-testing haircut on the walk-forward Sharpe gate: subtract scale*sqrt(2 ln trials)*sharpeStd/sqrt(folds) from each trial's mean Sharpe before comparing it to --min-wf-sharpe-mean. 0 disables (default); 1.0 is a reasonable starting point.")
+        <*> option auto (long "wf-sharpe-trials-prior" <> value 0 <> metavar "INT" <> help "Trials already evaluated on this symbol/interval in earlier runs. Added to --trials when sizing the multiple-testing haircut, so the deflation reflects cumulative selection rather than one invocation.")
         <*> strOption (long "tune-objective" <> value "roi" <> metavar "NAME")
         <*> option auto (long "tune-penalty-max-drawdown" <> value 1.5 <> metavar "FLOAT")
         <*> option auto (long "tune-penalty-turnover" <> value 0.2 <> metavar "FLOAT")
@@ -243,7 +244,7 @@ optimizerArgsParser =
         <*> option auto (long "trend-lookback-min" <> value 20 <> metavar "INT")
         <*> option auto (long "trend-lookback-max" <> value 60 <> metavar "INT")
         <*> option auto (long "p-long-short" <> value 0.2 <> metavar "FLOAT")
-        <*> option auto (long "p-intrabar-take-profit-first" <> value 0.2 <> metavar "FLOAT")
+        <*> option auto (long "p-intrabar-take-profit-first" <> value 0.0 <> metavar "FLOAT")
         <*> option auto (long "p-tri-layer" <> value 0.0 <> metavar "FLOAT")
         <*> option auto (long "tri-layer-fast-mult-min" <> value 0.5 <> metavar "FLOAT")
         <*> option auto (long "tri-layer-fast-mult-max" <> value 0.5 <> metavar "FLOAT")
@@ -823,6 +824,8 @@ validateArgs args = do
         Left "--wf-sharpe-std-score-penalty must be a finite value >= 0."
     when (oaWfSharpeTrialsHaircut args < 0 || not (finiteDouble (oaWfSharpeTrialsHaircut args))) $
         Left "--wf-sharpe-trials-haircut must be a finite value >= 0."
+    when (oaWfSharpeTrialsPrior args < 0) $
+        Left "--wf-sharpe-trials-prior must be >= 0."
     when (oaTuneMaxThresholdCandidates args < 0) $
         Left "--tune-max-threshold-candidates must be >= 0."
     when (oaSensorVarianceEwmaAlpha args < 0 || oaSensorVarianceEwmaAlpha args > 1) $

@@ -244,7 +244,7 @@ import Trader.Binance (
  )
 import Trader.BinanceIntervals (binanceIntervals)
 import Trader.BinanceTradeAnalysis (attachBinanceTradeMaxPnl, binanceTradeMaxPnlKlineRanges)
-import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreTradeMemoryFromStatus, snapshotMatchesTradeMemoryContext)
+import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreRiskHaltFromStatus, restoreTradeMemoryFromStatus, snapshotMatchesTradeMemoryContext)
 import Trader.BotStartSemantics (
     AdoptionEvidenceConfig (..),
     BacktestVerdict (..),
@@ -685,6 +685,7 @@ import Trader.Trading (
     StepMeta (..),
     Trade (..),
     TradeEntrySource (..),
+    armedMinExpectancy,
     defaultOutcomeWeightConfig,
     emptyBacktestCostAttribution,
     exitReasonCode,
@@ -6472,10 +6473,16 @@ data BotController = BotController
     , bcManualInFlight :: IORef Int
     , bcDrain :: DrainController
     -- ^ Shutdown latch: once draining, no bot is published and no bot order decision is made.
-    --     ^ Possibly-live manual trades between admission and completion; changed only under the 'bcRuntime' lock.
-    --     ^ Bumped under the 'bcRuntime' lock by every runtime mutation; readiness is only valid at the epoch it was scanned at.
-    --     ^ Binance account UID per credential pair, resolved once for live ownership identity.
+    , bcEntryLock :: MVar ()
+    -- ^ Serialises each bot's read-peers -> decide -> order -> publish sequence.
+    --     Fleet exposure limits are checked against the other bots' published
+    --     state; without this, bots whose candles close together all read the
+    --     same pre-entry snapshot and can jointly exceed the ceiling.
     }
+
+--     ^ Possibly-live manual trades between admission and completion; changed only under the 'bcRuntime' lock.
+--     ^ Bumped under the 'bcRuntime' lock by every runtime mutation; readiness is only valid at the epoch it was scanned at.
+--     ^ Binance account UID per credential pair, resolved once for live ownership identity.
 
 data BotStartRuntime = BotStartRuntime
     { bsrThreadId :: !ThreadId
@@ -7132,7 +7139,7 @@ botFeatureInputs st =
                 (Just (botVolumes st))
 
 newBotController :: DrainController -> IO BotController
-newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain
+newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newMVar ()
 
 emptyBotAdjustments :: BotAdjustments
 emptyBotAdjustments = BotAdjustments 0 0 0 0
@@ -8853,6 +8860,21 @@ for the first 'costCalibrationMinObservations' fills of each session.
 Fail-open: no snapshot, a context mismatch, or unparseable orders mean no
 seed.
 -}
+
+{- | Loss-limit halt carried over from the previous session's status snapshot
+(see 'restoreRiskHaltFromStatus'). @TRADER_BOT_CLEAR_RISK_HALTS=true@ is the
+operator's explicit reset: set it, restart once, then unset it.
+-}
+restoreRiskHaltFromSnapshotMaybe :: Maybe FilePath -> TenantKey -> Args -> String -> Int64 -> IO (Maybe (String, Int64))
+restoreRiskHaltFromSnapshotMaybe mDir tenantKey args sym nowMs = do
+    clearRaw <- lookupEnv "TRADER_BOT_CLEAR_RISK_HALTS"
+    let cleared = maybe False ((`elem` ["1", "true", "yes", "on"]) . map toLower . trim) clearRaw
+    if cleared
+        then pure Nothing
+        else do
+            mSnap <- readBotStatusSnapshotMaybe mDir tenantKey sym
+            pure (mSnap >>= restoreRiskHaltFromStatus (botTradeMemorySnapshotContext args sym) nowMs . bssStatus)
+
 restoreSlippageObservationsFromSnapshotMaybe :: Maybe FilePath -> TenantKey -> Args -> String -> IO [Double]
 restoreSlippageObservationsFromSnapshotMaybe mDir tenantKey args sym = do
     mSnap <- readBotStatusSnapshotMaybe mDir tenantKey sym
@@ -9652,7 +9674,19 @@ selectCompatibleExistingTopCombo limits sym args req export = pick matchingCombo
     -- Stale/incomplete evidence may be relaxed here, but the open-threshold
     -- ceiling may not (see 'topComboLiveAdoptionEligible'). Family quarantine
     -- still counts the live evidence of the combos the ceiling removes.
-    matchingCombos = filter (comboOpenThresholdWithinAdoptionCeiling . tcOpenThreshold) symbolCombos
+    --
+    -- "Stale or incomplete" waives freshness and missing walk-forward evidence
+    -- only. A combo whose minimum edge sits below the venue cost floor, or
+    -- whose backtest has too few trades to mean anything, is never adopted.
+    adoptionConfig = adoptionEvidenceConfigFromArgs args
+    matchingCombos =
+        filter
+            ( \combo ->
+                comboOpenThresholdWithinAdoptionCeiling (tcOpenThreshold combo)
+                    && not (topComboMinEdgeBelowFloorWithConfig adoptionConfig combo)
+                    && not (topComboTradeCountBelowFloorWithConfig adoptionConfig combo)
+            )
+            symbolCombos
     pick candidates =
         case bestTopComboFromListWithEvidence symbolCombos candidates of
             Nothing -> Nothing
@@ -10211,6 +10245,11 @@ topComboDeployableOverrideEvidenceEligible combo =
     hasNonRawEvidence =
         not (topComboTradeCountBelowFloor combo)
             && maybe False isFiniteDouble (topComboMetricDouble "annualizedReturn" combo)
+            -- An operator pin may waive walk-forward stability, never the cost
+            -- floor or the open-threshold ceiling: a pin below costs loses by
+            -- construction and a pin above the ceiling never trades.
+            && not (topComboMinEdgeBelowFloorWithConfig (AdoptionEvidenceConfig adoptionMinEdgeFloor adoptionMinTradeCount adoptionMinWalkForwardSharpeMean adoptionMaxWalkForwardSharpeStd) combo)
+            && comboOpenThresholdWithinAdoptionCeiling (tcOpenThreshold combo)
     storedTier = do
         processing <- tcProcessing combo
         KM.lookup "tier" processing >>= AT.parseMaybe parseJSON
@@ -10754,7 +10793,7 @@ botStartWorker mOps metrics mJournal mWebhook mBotStateDir topCombosStore limits
                             argsFinal
                             settings
                             nowStart
-                    initBotState (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) (recordBotStartupOrders mOps metrics mJournal mWebhook) sym
+                    initBotState (botStartupEntryGuard ctrl tenantKey argsFinal) (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) (recordBotStartupOrders mOps metrics mJournal mWebhook) sym
     r <- trySync (doStart args) :: IO (Either SomeException BotState)
     case r of
         Left ex -> do
@@ -11585,8 +11624,48 @@ botGetStateFor ctrl tenantKey symRaw = do
         Just (BotRunning rt) -> Just <$> readMVar (brStateVar rt)
         _ -> pure Nothing
 
-initBotState :: DrainController -> Maybe FilePath -> Maybe OpsStore -> TenantKey -> Args -> BotSettings -> Maybe Text -> Maybe Text -> Maybe PortfolioCapitalPreservationReport -> (BotState -> IO ()) -> String -> IO BotState
-initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp mStartupPortfolioCapitalPreservation recordStartupOrders sym = do
+{- | Runs a bot's startup entry under the fleet entry lock, after checking the
+gross exposure ceiling against the already-published bots. 'Nothing' means
+the entry was withheld (the bot starts flat and its next closed candle
+decides, with every candle-path gate applied).
+-}
+newtype StartupEntryGuard = StartupEntryGuard
+    { segGuardedEntry :: Double -> IO ApiOrderResult -> IO (Maybe ApiOrderResult)
+    }
+
+-- | Open exposure a bot contributes to the fleet, as a fraction of equity.
+botStateOpenExposure :: BotState -> Double
+botStateOpenExposure st =
+    let pos = vectorLastOr 0 (botPositions st)
+     in if pos == 0
+            then 0
+            else case botOpenTrade st of
+                Just ot -> max 0 (botOpenSize ot)
+                Nothing -> max 0 (argMaxPositionSize (botArgs st))
+
+botStartupEntryGuard :: BotController -> TenantKey -> Args -> StartupEntryGuard
+botStartupEntryGuard ctrl tenantKey args =
+    StartupEntryGuard $ \entrySize placeEntry ->
+        withMVar (bcEntryLock ctrl) $ \_ -> do
+            peers <- botGetStates ctrl tenantKey
+            let grossNow = sum (map botStateOpenExposure peers)
+                blocked =
+                    case argMaxGrossExposure args of
+                        Just lim | lim > 0 -> grossNow + max 0 entrySize > lim
+                        _ -> False
+            if blocked
+                then do
+                    putStrLn
+                        ( printf
+                            "Startup entry withheld (MAX_GROSS_EXPOSURE): fleet gross %.4f + entry %.4f exceeds the ceiling."
+                            grossNow
+                            (max 0 entrySize)
+                        )
+                    pure Nothing
+                else Just <$> placeEntry
+
+initBotState :: StartupEntryGuard -> DrainController -> Maybe FilePath -> Maybe OpsStore -> TenantKey -> Args -> BotSettings -> Maybe Text -> Maybe Text -> Maybe PortfolioCapitalPreservationReport -> (BotState -> IO ()) -> String -> IO BotState
+initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings mComboUuid originIp mStartupPortfolioCapitalPreservation recordStartupOrders sym = do
     let lookback = argLookback args
     now <- getTimestampMs
     env <- makeBinanceEnv mOps args
@@ -11616,6 +11695,9 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
     restoredTrades <- restoreTradeMemoryFromSnapshotMaybe mBotStateDir tenantKey args sym
     restoredCloseTimingSamples <- restoreCloseTimingSamplesFromSnapshotMaybe mBotStateDir tenantKey args sym
     restoredSlippages <- restoreSlippageObservationsFromSnapshotMaybe mBotStateDir tenantKey args sym
+    restoredRiskHalt <- restoreRiskHaltFromSnapshotMaybe mBotStateDir tenantKey args sym now
+    for_ restoredRiskHalt $ \(reason, _) ->
+        putStrLn ("Bot " ++ sym ++ ": restored risk halt " ++ reason ++ " from the previous session; no new entries until it expires or TRADER_BOT_CLEAR_RISK_HALTS=true clears it.")
     rankedAuthority <- newIORef Nothing
     (restoredNeuralGovernorState, restoredIntervalStudies) <- restoreNeuralGovernorStateFromSnapshotMaybe mBotStateDir tenantKey args sym (bsNeuralGovernorConfig settings)
     unless (null restoredSlippages) $
@@ -12003,7 +12085,14 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
             else
                 if argPositioning args == LongShort && desiredPosSignal == 0 && startPos0 /= 0
                     then Just <$> placeBotCloseIfEnabled drain args settings latestOrder env sym
-                    else Just <$> placeIfEnabled drain args settings latestOrder env sym
+                    else
+                        if startPos0 == 0 && desiredPosSignal /= 0
+                            then
+                                if isJust restoredRiskHalt
+                                    then pure Nothing -- still halted from the previous session
+                                    else -- A fresh entry at startup obeys the same fleet exposure ceiling as a candle entry.
+                                        segGuardedEntry startupEntryGuard entrySize (placeIfEnabled drain args settings latestOrder env sym)
+                            else Just <$> placeIfEnabled drain args settings latestOrder env sym
 
     let qtyEps = 1e-9
         isPositiveQty q = q > qtyEps
@@ -12038,8 +12127,12 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
             case mOrder of
                 Just o | aorReduceOnly o -> startSize
                 _ -> targetQtyForSwitch
+        -- The exposure ceiling or a restored halt withheld the startup entry:
+        -- nothing was sent, so nothing filled (paper mode included).
+        startupEntryWithheld =
+            wantSwitch && not drainingAtStart && startPos0 == 0 && desiredPosSignal /= 0 && isNothing mOrder
         executedQtyRaw
-            | not wantSwitch || drainingAtStart = 0
+            | not wantSwitch || drainingAtStart || startupEntryWithheld = 0
             | not tradeEnabled = primaryIntent
             | alreadyMsg = primaryIntent
             | otherwise =
@@ -12208,13 +12301,16 @@ initBotState drain mBotStateDir mOps tenantKey args settings mComboUuid originIp
         weekKey = vectorLastOr now openV2 `div` weekMs
         weekStartEq = vectorLastOr 1.0 eq2
         initOrderErrors =
-            if tradeEnabled && wantSwitch && not stateReconciled
+            if tradeEnabled && wantSwitch && not stateReconciled && not startupEntryWithheld
                 then 1
                 else 0
         (haltReason0, haltedAt0) =
-            case argMaxOrderErrors args of
-                Just lim | initOrderErrors >= lim -> (Just "MAX_ORDER_ERRORS", Just now)
-                _ -> (Nothing, Nothing)
+            case restoredRiskHalt of
+                Just (reason, haltedAt) -> (Just reason, Just haltedAt)
+                Nothing ->
+                    case argMaxOrderErrors args of
+                        Just lim | initOrderErrors >= lim -> (Just "MAX_ORDER_ERRORS", Just now)
+                        _ -> (Nothing, Nothing)
         decisionTrace0 =
             buildBotDecisionTrace settings startPos0 desiredPosSignal desiredPos latest mOrder haltReason0
 
@@ -12832,6 +12928,147 @@ rebuildKalmanCtx args lookback featureInputs =
                     (kalPrev, hmmPrev, svPrev) = foldl' step (kal0, hmm0, sv0) [0 .. n - 2]
                  in Right (predictors, kalPrev, hmmPrev, svPrev)
 
+{- | Combo parameters the optimizer's backtest used that 'parseTopComboToArgs'
+historically dropped, so a live bot ran process defaults for them and traded a
+different strategy from the one that was ranked. Each key is optional: a combo
+that does not carry it keeps the base value. Non-finite numbers are ignored.
+-}
+applyComboBacktestParams :: KM.KeyMap Aeson.Value -> Args -> Args
+applyComboBacktestParams params args0 =
+    foldl' (\acc step -> step acc) args0 steps
+  where
+    look :: (FromJSON a) => String -> Maybe a
+    look k = KM.lookup (AK.fromString k) params >>= AT.parseMaybe parseJSON
+    finite x = not (isNaN x || isInfinite x)
+    dbl k clampTo setter acc =
+        case look k of
+            Just x | finite x -> setter acc (clampTo x)
+            _ -> acc
+    int k setter acc =
+        case look k of
+            Just n -> setter acc (max 0 n)
+            Nothing -> acc
+    bool k setter acc =
+        case look k of
+            Just b -> setter acc b
+            Nothing -> acc
+    -- A present-but-null key clears the optional limit; a value outside the
+    -- accepted range also clears it rather than tripping an invalid-limit halt.
+    optDbl k accept setter acc =
+        case KM.lookup (AK.fromString k) params of
+            Nothing -> acc
+            Just Aeson.Null -> setter acc Nothing
+            Just v ->
+                case AT.parseMaybe parseJSON v of
+                    Just x | finite x && accept x -> setter acc (Just x)
+                    Just _ -> setter acc Nothing
+                    Nothing -> acc
+    optInt k setter acc =
+        case KM.lookup (AK.fromString k) params of
+            Nothing -> acc
+            Just Aeson.Null -> setter acc Nothing
+            Just v ->
+                case AT.parseMaybe parseJSON v of
+                    Just n | n > (0 :: Int) -> setter acc (Just n)
+                    Just _ -> setter acc Nothing
+                    Nothing -> acc
+    nonNeg = max 0
+    unit = max 0 . min 1
+    fraction x = x > 0 && x < 1
+    positive x = x > 0
+    steps =
+        [ dbl "routerScorePnlWeight" nonNeg (\a v -> a{argRouterScorePnlWeight = v})
+        , dbl "minSignalToNoise" nonNeg (\a v -> a{argMinSignalToNoise = v})
+        , dbl "snrSizeWeight" nonNeg (\a v -> a{argSnrSizeWeight = v})
+        , dbl "thresholdFactorAlpha" nonNeg (\a v -> a{argThresholdFactorAlpha = v})
+        , dbl "thresholdFactorMin" nonNeg (\a v -> a{argThresholdFactorMin = v})
+        , dbl "thresholdFactorMax" nonNeg (\a v -> a{argThresholdFactorMax = v})
+        , dbl "thresholdFactorFloor" nonNeg (\a v -> a{argThresholdFactorFloor = v})
+        , dbl "thresholdFactorEdgeKalWeight" id (\a v -> a{argThresholdFactorEdgeKalWeight = v})
+        , dbl "thresholdFactorEdgeLstmWeight" id (\a v -> a{argThresholdFactorEdgeLstmWeight = v})
+        , dbl "thresholdFactorKalmanZWeight" id (\a v -> a{argThresholdFactorKalmanZWeight = v})
+        , dbl "thresholdFactorHighVolWeight" id (\a v -> a{argThresholdFactorHighVolWeight = v})
+        , dbl "thresholdFactorConformalWeight" id (\a v -> a{argThresholdFactorConformalWeight = v})
+        , dbl "thresholdFactorQuantileWeight" id (\a v -> a{argThresholdFactorQuantileWeight = v})
+        , dbl "thresholdFactorLstmConfWeight" id (\a v -> a{argThresholdFactorLstmConfWeight = v})
+        , dbl "thresholdFactorLstmHealthWeight" id (\a v -> a{argThresholdFactorLstmHealthWeight = v})
+        , dbl "triLayerCloudPadding" nonNeg (\a v -> a{argTriLayerCloudPadding = v})
+        , dbl "triLayerCloudSlope" nonNeg (\a v -> a{argTriLayerCloudSlope = v})
+        , dbl "triLayerCloudWidth" nonNeg (\a v -> a{argTriLayerCloudWidth = v})
+        , dbl "kalmanBandStdMult" nonNeg (\a v -> a{argKalmanBandStdMult = v})
+        , dbl "lstmConfidenceSoft" unit (\a v -> a{argLstmConfidenceSoft = v})
+        , dbl "lstmConfidenceHard" unit (\a v -> a{argLstmConfidenceHard = v})
+        , dbl "stopLossVolMult" nonNeg (\a v -> a{argStopLossVolMult = v})
+        , dbl "takeProfitVolMult" nonNeg (\a v -> a{argTakeProfitVolMult = v})
+        , dbl "trailingStopVolMult" nonNeg (\a v -> a{argTrailingStopVolMult = v})
+        , dbl "protectionMinConfidence" unit (\a v -> a{argProtectionMinConfidence = v})
+        , dbl "kellyLiteFraction" nonNeg (\a v -> a{argKellyLiteFraction = v})
+        , dbl "kellyLiteFloor" nonNeg (\a v -> a{argKellyLiteFloor = v})
+        , dbl "kellyLiteCap" nonNeg (\a v -> a{argKellyLiteCap = v})
+        , dbl "routerRegimeMinFraction" unit (\a v -> a{argRouterRegimeMinFraction = v})
+        , dbl "routerMinScore" id (\a v -> a{argRouterMinScore = v})
+        , dbl "takeProfitPartial" unit (\a v -> a{argTakeProfitPartial = v})
+        , dbl "adaptiveEdgeBufferMax" nonNeg (\a v -> a{argAdaptiveEdgeBufferMax = v})
+        , dbl "adaptiveMinSignalToNoiseMax" nonNeg (\a v -> a{argAdaptiveMinSignalToNoiseMax = v})
+        , dbl "adaptiveKalmanZMinMax" nonNeg (\a v -> a{argAdaptiveKalmanZMinMax = v})
+        , dbl "adaptiveWinRateSlack" nonNeg (\a v -> a{argAdaptiveWinRateSlack = v})
+        , dbl "adaptiveProfitFactorSlack" nonNeg (\a v -> a{argAdaptiveProfitFactorSlack = v})
+        , dbl "metaLabelMinEdge" nonNeg (\a v -> a{argMetaLabelMinEdge = v})
+        , dbl "metaLabelMinConfidence" unit (\a v -> a{argMetaLabelMinConfidence = v})
+        , dbl "regimeBankHysteresis" nonNeg (\a v -> a{argRegimeBankHysteresis = v})
+        , dbl "regimeTrendOpenMult" nonNeg (\a v -> a{argRegimeTrendOpenMult = v})
+        , dbl "regimeMrOpenMult" nonNeg (\a v -> a{argRegimeMrOpenMult = v})
+        , dbl "regimeHighVolOpenMult" nonNeg (\a v -> a{argRegimeHighVolOpenMult = v})
+        , dbl "regimeTrendSizeMult" nonNeg (\a v -> a{argRegimeTrendSizeMult = v})
+        , dbl "regimeMrSizeMult" nonNeg (\a v -> a{argRegimeMrSizeMult = v})
+        , dbl "regimeHighVolSizeMult" nonNeg (\a v -> a{argRegimeHighVolSizeMult = v})
+        , dbl "crossAssetMinBeta" id (\a v -> a{argCrossAssetMinBeta = v})
+        , dbl "crossAssetMinEdge" nonNeg (\a v -> a{argCrossAssetMinEdge = v})
+        , dbl "pairsStatArbZEntry" nonNeg (\a v -> a{argPairsStatArbZEntry = v})
+        , dbl "pairsStatArbSizeMult" nonNeg (\a v -> a{argPairsStatArbSizeMult = v})
+        , dbl "fundingOiSizeMult" nonNeg (\a v -> a{argFundingOiSizeMult = v})
+        , int "triLayerTouchLookback" (\a v -> a{argTriLayerTouchLookback = v})
+        , int "kalmanBandLookback" (\a v -> a{argKalmanBandLookback = v})
+        , int "lstmExitFlipBars" (\a v -> a{argLstmExitFlipBars = v})
+        , int "lstmExitFlipGraceBars" (\a v -> a{argLstmExitFlipGraceBars = v})
+        , int "routerLookback" (\a v -> a{argRouterLookback = v})
+        , int "routerRegimeMinBars" (\a v -> a{argRouterRegimeMinBars = v})
+        , int "expectancyLookback" (\a v -> a{argExpectancyLookback = v})
+        , int "lossStreakMax" (\a v -> a{argLossStreakMax = v})
+        , int "lossStreakCooldownBars" (\a v -> a{argLossStreakCooldownBars = v})
+        , int "adaptiveTrendLookbackMax" (\a v -> a{argAdaptiveTrendLookbackMax = v})
+        , int "perfLookback" (\a v -> a{argPerfLookback = v})
+        , int "mtfFastBars" (\a v -> a{argMtfFastBars = v})
+        , int "mtfMidBars" (\a v -> a{argMtfMidBars = v})
+        , int "mtfSlowBars" (\a v -> a{argMtfSlowBars = v})
+        , int "mtfMinAgree" (\a v -> a{argMtfMinAgree = v})
+        , int "pairsStatArbLookback" (\a v -> a{argPairsStatArbLookback = v})
+        , int "fundingOiVolLookback" (\a v -> a{argFundingOiVolLookback = v})
+        , bool "thresholdFactorEnabled" (\a v -> a{argThresholdFactorEnabled = v})
+        , bool "triLayerExitOnSlow" (\a v -> a{argTriLayerExitOnSlow = v})
+        , bool "lstmExitFlipStrong" (\a v -> a{argLstmExitFlipStrong = v})
+        , bool "kellyLiteSizing" (\a v -> a{argKellyLiteSizing = v})
+        , bool "adaptiveFilters" (\a v -> a{argAdaptiveFilters = v})
+        , bool "metaLabelFilter" (\a v -> a{argMetaLabelFilter = v})
+        , bool "metaLabelRequireBand" (\a v -> a{argMetaLabelRequireBand = v})
+        , bool "regimeParameterBank" (\a v -> a{argRegimeParameterBank = v})
+        , bool "multiTimeframeConsensus" (\a v -> a{argMultiTimeframeConsensus = v})
+        , bool "crossAssetConfirmation" (\a v -> a{argCrossAssetConfirmation = v})
+        , bool "pairsStatArb" (\a v -> a{argPairsStatArb = v})
+        , bool "fundingOiAware" (\a v -> a{argFundingOiAware = v})
+        , bool "triLayerPriceAction" (\a v -> a{argTriLayerRequirePriceAction = v})
+        , optDbl "riskPerTrade" positive (\a v -> a{argRiskPerTrade = v})
+        , optDbl "maxWeeklyLoss" fraction (\a v -> a{argMaxWeeklyLoss = v})
+        , optDbl "minExpectancy" (const True) (\a v -> a{argMinExpectancy = v})
+        , optDbl "perfMinWinRate" (\x -> x >= 0 && x <= 1) (\a v -> a{argPerfMinWinRate = v})
+        , optDbl "perfMinProfitFactor" positive (\a v -> a{argPerfMinProfitFactor = v})
+        , optDbl "fundingOiFundingCap" positive (\a v -> a{argFundingOiFundingCap = v})
+        , optDbl "fundingOiVolCap" positive (\a v -> a{argFundingOiVolCap = v})
+        , optInt "maxTradesPerDay" (\a v -> a{argMaxTradesPerDay = v})
+        , optInt "maxOpenPositions" (\a v -> a{argMaxOpenPositions = v})
+        , optInt "maxOpenPerBase" (\a v -> a{argMaxOpenPerBase = v})
+        ]
+
 parseTopComboToArgs :: Args -> TopCombo -> Either String Args
 parseTopComboToArgs base combo = do
     let params = tcParams combo
@@ -12939,9 +13176,10 @@ parseTopComboToArgs base combo = do
         maxConformalWidth = pickMaybeMaybeDbl "maxConformalWidth" (argMaxConformalWidth base)
         maxQuantileWidth = pickMaybeMaybeDbl "maxQuantileWidth" (argMaxQuantileWidth base)
 
-        maxDD = pickMaybeMaybeDbl "maxDrawdown" (argMaxDrawdown base)
-        maxDL = pickMaybeMaybeDbl "maxDailyLoss" (argMaxDailyLoss base)
-        maxOE = pickMaybeMaybeInt "maxOrderErrors" (argMaxOrderErrors base)
+        -- Fleet loss limits on the base args can be tightened by a combo, never loosened or cleared.
+        maxDD = tightenExposureLimit (argMaxDrawdown base) (pickMaybeMaybeDbl "maxDrawdown" (argMaxDrawdown base))
+        maxDL = tightenExposureLimit (argMaxDailyLoss base) (pickMaybeMaybeDbl "maxDailyLoss" (argMaxDailyLoss base))
+        maxOE = tightenCountLimit (argMaxOrderErrors base) (pickMaybeMaybeInt "maxOrderErrors" (argMaxOrderErrors base))
 
         orderQuantity = pickMaybeMaybePositiveDbl "orderQuantity" (argOrderQuantity base)
         orderQuote = pickMaybeMaybePositiveDbl "orderQuote" (argOrderQuote base)
@@ -13374,7 +13612,7 @@ parseTopComboToArgs base combo = do
                 , argSweepThreshold = False
                 }
 
-    pure out
+    pure (applyComboBacktestParams params out)
 
 buildOptimizerUpdate :: BotState -> TopCombo -> IO (Either String BotOptimizerUpdate)
 buildOptimizerUpdate st combo = do
@@ -13448,6 +13686,30 @@ buildOptimizerUpdate st combo = do
                                                 , bouObjective = tcObjectiveLabel combo
                                                 , bouScore = tcScore combo
                                                 }
+
+{- | Trials the auto-optimizer has already scored for one symbol/interval.
+
+Every cycle re-searches almost the same backtest window, so the selection the
+multiple-testing haircut must deflate is cumulative across cycles. The count
+is a small text file next to the optimizer's CSVs; an unreadable or missing
+file counts as zero (fail open to the per-run haircut, never crash the loop).
+-}
+readOptimizerTrialCount :: FilePath -> IO Int
+readOptimizerTrialCount path = do
+    r <- trySync (readFile path >>= \raw -> length raw `seq` pure raw) :: IO (Either SomeException String)
+    pure $ case r of
+        Right raw | Just n <- readMaybe (trim raw), n >= 0 -> n
+        _ -> 0
+
+bumpOptimizerTrialCount :: FilePath -> Int -> IO ()
+bumpOptimizerTrialCount path added = do
+    prior <- readOptimizerTrialCount path
+    let next = min optimizerTrialCountCeiling (prior + max 0 added)
+    _ <- trySync (writeFile path (show next)) :: IO (Either SomeException ())
+    pure ()
+
+optimizerTrialCountCeiling :: Int
+optimizerTrialCountCeiling = 1000000000
 
 sanitizeFileComponent :: String -> String
 sanitizeFileComponent raw =
@@ -14146,6 +14408,8 @@ autoOptimizerLoop drain baseArgs mStateSyncTarget mOps mJournal optimizerTmp top
                                                                                     )
                                                                             writeKlinesCsv csvPath ks
                                                                             ts <- fmap (floor . (* 1000)) getPOSIXTime
+                                                                            let trialCountPath = optimizerTmp </> ("auto-trials-" ++ sanitizeFileComponent sym ++ "-" ++ sanitizeFileComponent interval ++ ".count")
+                                                                            priorTrials <- readOptimizerTrialCount trialCountPath
                                                                             randId <- randomIO :: IO Word64
                                                                             seedId <- randomIO :: IO Word64
                                                                             adoptOverride <-
@@ -14228,6 +14492,8 @@ autoOptimizerLoop drain baseArgs mStateSyncTarget mOps mJournal optimizerTmp top
                                                                                                , show wfSharpeStdScorePenalty
                                                                                                , "--wf-sharpe-trials-haircut"
                                                                                                , show wfSharpeTrialsHaircut
+                                                                                               , "--wf-sharpe-trials-prior"
+                                                                                               , show (priorTrials :: Int)
                                                                                                , "--binary"
                                                                                                , exePath
                                                                                                , "--disable-lstm-persistence"
@@ -14315,6 +14581,7 @@ autoOptimizerLoop drain baseArgs mStateSyncTarget mOps mJournal optimizerTmp top
                                                                                         discoveryRecoveryMinCalmar
                                                                                         discoveryRecoveryArgs
                                                                                 runAutoAttempt attempt recordsOut argsOut = do
+                                                                                    bumpOptimizerTrialCount trialCountPath (if attempt == "primary" then trials else discoveryRecoveryTrials)
                                                                                     runResult <- runOptimizerProcess drain projectRoot recordsOut maxOutputBytes argsOut
                                                                                     summary <- readOptimizerRecordsSummary recordsOut
                                                                                     case runResult of
@@ -14932,6 +15199,10 @@ studyBotIntervals stVar studiesRef = forever $ do
             atomicModifyIORef' studiesRef (\m -> (M.insert interval result m, ()))
     threadDelay 15000000
 
+-- | Closed candles requested per bot poll.
+botPollKlineWindow :: Int
+botPollKlineWindow = 10
+
 botLoop :: Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> Maybe FilePath -> TopCombosBacktestCtx -> BotController -> MVar BotState -> MVar () -> Maybe (MVar (Maybe BotOptimizerUpdate)) -> IO ()
 botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stopSig mOptimizerPending = do
     tid <- myThreadId
@@ -14975,7 +15246,7 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
                         sym = botSymbol st
                         pollSec = bsPollSeconds (botSettings st)
                     t0 <- getTimestampMs
-                    r <- trySync (fetchKlines env sym (argInterval (botArgs st)) 10) :: IO (Either SomeException [Kline])
+                    r <- trySync (fetchKlines env sym (argInterval (botArgs st)) botPollKlineWindow) :: IO (Either SomeException [Kline])
                     t1 <- getTimestampMs
                     let latMs = max 0 (fromIntegral (t1 - t0) :: Int)
                     case r of
@@ -15038,24 +15309,40 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
                                                             }
                                                     }
                                             stBlocked = stBlocked0{botDecisionTrace = botDecisionTraceFromState stBlocked0}
+                                            -- The whole polling window is newer than the last applied
+                                            -- candle: the outage was longer than the window, so waiting
+                                            -- can never close the gap. Replaying the missed candles
+                                            -- would place orders on stale bars; end this worker instead
+                                            -- so the supervisor restarts it with rebuilt history.
+                                            gapBeyondWindow =
+                                                lastSeen > 0 && length ks >= botPollKlineWindow && all (\k -> kOpenTime k > lastSeen) ks
                                         _ <- swapMVar stVar stBlocked
                                         persistBotStatusMaybe mBotStateDir stBlocked
                                         logStatusIfDue stBlocked
-                                        sleepSec pollSec
-                                        loop
+                                        if gapBeyondWindow
+                                            then do
+                                                hPutStrLn stderr ("Bot " ++ sym ++ ": market data gap exceeds the polling window (" ++ issue ++ "); stopping this worker so it restarts with rebuilt history.")
+                                                journalWriteMaybe mJournal (object ["type" .= ("bot.stopped_market_data_gap" :: String), "atMs" .= t1, "symbol" .= sym, "issue" .= issue])
+                                            else do
+                                                sleepSec pollSec
+                                                loop
                                     Nothing -> do
                                         tProc0 <- getTimestampMs
-                                        st1 <- foldl' (\ioAcc k -> ioAcc >>= \s0 -> botApplyKlineSafe mOps metrics mJournal mWebhook topCombosCtx ctrl s0 k) (pure stPolled) newKs
-                                        tProc1 <- getTimestampMs
-                                        let batchMs = max 0 (fromIntegral (tProc1 - tProc0) :: Int)
-                                            batchSize = length newKs
-                                            st1' =
-                                                st1
-                                                    { botLastBatchAtMs = tProc1
-                                                    , botLastBatchSize = batchSize
-                                                    , botLastBatchMs = batchMs
-                                                    }
-                                        _ <- swapMVar stVar st1'
+                                        -- Decide, order and publish under the fleet entry lock so the
+                                        -- next bot's exposure check sees this bot's new position.
+                                        (st1', tProc1) <- withMVar (bcEntryLock ctrl) $ \_ -> do
+                                            st1 <- foldl' (\ioAcc k -> ioAcc >>= \s0 -> botApplyKlineSafe mOps metrics mJournal mWebhook topCombosCtx ctrl s0 k) (pure stPolled) newKs
+                                            tProcDone <- getTimestampMs
+                                            let batchMs = max 0 (fromIntegral (tProcDone - tProc0) :: Int)
+                                                batchSize = length newKs
+                                                stDone =
+                                                    st1
+                                                        { botLastBatchAtMs = tProcDone
+                                                        , botLastBatchSize = batchSize
+                                                        , botLastBatchMs = batchMs
+                                                        }
+                                            _ <- swapMVar stVar stDone
+                                            pure (stDone, tProcDone)
                                         persistBotStatusMaybe mBotStateDir st1'
                                         when (vectorLastOr 0 (botPositions st) /= vectorLastOr 0 (botPositions st1')) $ do
                                             -- Persist the durable position-to-bot association as soon as an order changes exposure.
@@ -15238,6 +15525,19 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                     )
                                 pure stFinal
 
+{- | Bookkeeping that follows an order the venue may already have accepted
+(journal, trade log, origin row, webhook, metrics). A failure here must not
+abort the candle: the handler's caller would then discard the new position
+state while the exchange position exists, leaving it unmanaged until the
+next reconcile.
+-}
+postOrderEffect :: IO () -> IO ()
+postOrderEffect act = do
+    r <- trySync act :: IO (Either SomeException ())
+    case r of
+        Right () -> pure ()
+        Left ex -> hPutStrLn stderr ("Post-order bookkeeping failed (position state kept): " ++ show ex)
+
 botApplyKlineSafe :: Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
 botApplyKlineSafe mOps metrics mJournal mWebhook topCombosCtx ctrl st k = do
     -- A draining server applies no new candle: no live or paper decision and no state change after the latch.
@@ -15396,7 +15696,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                     , hiMaxDailyLossLim = argMaxDailyLoss args
                     , hiMaxWeeklyLossLim = argMaxWeeklyLoss args
                     , hiMaxDrawdownLim = argMaxDrawdown args
-                    , hiMinExpectancy = argMinExpectancy args
+                    , hiMinExpectancy = armedMinExpectancy (argMinExpectancy args) expectancy
                     , hiPositionSize = max 0 prevSize
                     , hiMaxPositionSizeLim = Nothing
                     , hiConsecutiveLosses = 0
@@ -16208,20 +16508,21 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                             else 0
                     (haltReason3, haltedAt3) = haltForOrderFailure errors1 oPartial
 
-                metricsRecordOrder metrics oPartial
-                journalWriteMaybe
-                    mJournal
-                    ( object
-                        [ "type" .= ("bot.order" :: String)
-                        , "atMs" .= now
-                        , "symbol" .= botSymbol st
-                        , "market" .= marketCode (argBinanceMarket args)
-                        , "event" .= orderEv
-                        , "partial" .= True
-                        , "partialSize" .= partialSize
-                        , "remainingSize" .= remainingSize
-                        ]
-                    )
+                postOrderEffect $ metricsRecordOrder metrics oPartial
+                postOrderEffect $
+                    journalWriteMaybe
+                        mJournal
+                        ( object
+                            [ "type" .= ("bot.order" :: String)
+                            , "atMs" .= now
+                            , "symbol" .= botSymbol st
+                            , "market" .= marketCode (argBinanceMarket args)
+                            , "event" .= orderEv
+                            , "partial" .= True
+                            , "partialSize" .= partialSize
+                            , "remainingSize" .= remainingSize
+                            ]
+                        )
                 opsAppendMaybe
                     mOps
                     (Just (botTenantKey st))
@@ -16250,7 +16551,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                     (orderComboUuid (prevPos /= 0) (botOpenTradeComboUuidMaybe openTrade1) (botComboUuid st))
                     (Just (T.pack (botSymbol st)))
                     (orderIdFromOrderResult oPartial)
-                webhookNotifyMaybe mWebhook (webhookEventBotOrder args (botSymbol st) opSide priceNew oPartial)
+                postOrderEffect $ webhookNotifyMaybe mWebhook (webhookEventBotOrder args (botSymbol st) opSide priceNew oPartial)
 
                 pure
                     ( if posAfterPartial /= prevPos
@@ -16322,9 +16623,16 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                                             else applyExecutedQuantity prevPos prevSize (opSide == "BUY") executedQtyRaw
                             appliedExecution =
                                 isPositiveQty closeQty || isPositiveQty openQty
+                            -- Equity after the close leg's cost and before the entry leg's
+                            -- cost: a closed trade ends here and a new trade starts here, so
+                            -- each trade's return carries its own entry and exit costs.
+                            eqAfterClose =
+                                if appliedExecution
+                                    then applyCostForSize eqAfterReturn closeQty
+                                    else eqAfterReturn
                             eqAfterFee =
                                 if appliedExecution
-                                    then applyCostForSize (applyCostForSize eqAfterReturn closeQty) openQty
+                                    then applyCostForSize eqAfterClose openQty
                                     else eqAfterReturn
                             switchedApplied1 = posNew /= prevPos
                             opsNew =
@@ -16336,15 +16644,15 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                                 if not appliedExecution
                                     then (openTrade1, botTrades st)
                                     else case (prevPos, posNew, openTrade1) of
-                                        (0, 1, _) -> (Just (openTradeFor SideLong entryPx eqAfterFee sizeNew), botTrades st)
-                                        (0, -1, _) -> (Just (openTradeFor SideShort entryPx eqAfterFee sizeNew), botTrades st)
+                                        (0, 1, _) -> (Just (openTradeFor SideLong entryPx eqAfterClose sizeNew), botTrades st)
+                                        (0, -1, _) -> (Just (openTradeFor SideShort entryPx eqAfterClose sizeNew), botTrades st)
                                         (1, 0, Just ot) -> (Nothing, botTrades st ++ [closeTradeAt eqAfterFee ot])
                                         (-1, 0, Just ot) -> (Nothing, botTrades st ++ [closeTradeAt eqAfterFee ot])
                                         (1, 1, Just ot) -> (Just ot{botOpenSize = sizeNew}, botTrades st)
                                         (-1, -1, Just ot) -> (Just ot{botOpenSize = sizeNew}, botTrades st)
-                                        (1, -1, Just ot) -> (Just (openTradeFor SideShort entryPx eqAfterFee sizeNew), botTrades st ++ [closeTradeAt eqAfterFee ot])
-                                        (-1, 1, Just ot) -> (Just (openTradeFor SideLong entryPx eqAfterFee sizeNew), botTrades st ++ [closeTradeAt eqAfterFee ot])
-                                        (_, p, _) | p /= 0 -> (Just (openTradeFor (sideFromPos p) entryPx eqAfterFee sizeNew), botTrades st)
+                                        (1, -1, Just ot) -> (Just (openTradeFor SideShort entryPx eqAfterClose sizeNew), botTrades st ++ [closeTradeAt eqAfterClose ot])
+                                        (-1, 1, Just ot) -> (Just (openTradeFor SideLong entryPx eqAfterClose sizeNew), botTrades st ++ [closeTradeAt eqAfterClose ot])
+                                        (_, p, _) | p /= 0 -> (Just (openTradeFor (sideFromPos p) entryPx eqAfterClose sizeNew), botTrades st)
                                         _ -> (openTrade1, botTrades st)
                             closeTimingSamplesNew =
                                 if not appliedExecution
@@ -16362,17 +16670,18 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                                     else 0
                             (haltReason3, haltedAt3) = haltForOrderFailure errors1 o
 
-                        metricsRecordOrder metrics o
-                        journalWriteMaybe
-                            mJournal
-                            ( object
-                                [ "type" .= ("bot.order" :: String)
-                                , "atMs" .= now
-                                , "symbol" .= botSymbol st
-                                , "market" .= marketCode (argBinanceMarket args)
-                                , "event" .= orderEv
-                                ]
-                            )
+                        postOrderEffect $ metricsRecordOrder metrics o
+                        postOrderEffect $
+                            journalWriteMaybe
+                                mJournal
+                                ( object
+                                    [ "type" .= ("bot.order" :: String)
+                                    , "atMs" .= now
+                                    , "symbol" .= botSymbol st
+                                    , "market" .= marketCode (argBinanceMarket args)
+                                    , "event" .= orderEv
+                                    ]
+                                )
                         opsAppendMaybe
                             mOps
                             (Just (botTenantKey st))
@@ -16399,16 +16708,17 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                             (Just (T.pack (botSymbol st)))
                             (orderIdFromOrderResult o)
                         when (shouldPersistPositionOriginOnSwitch tradeEnabled (argBinanceLive args) switchedApplied1 (aorSent o)) $
-                            persistPositionOriginMaybe
-                                mOps
-                                (botTenantKey st)
-                                args
-                                (botSymbol st)
-                                posNew
-                                (botComboUuid st)
-                                (orderIdFromOrderResult o)
-                                now
-                        webhookNotifyMaybe mWebhook (webhookEventBotOrder args (botSymbol st) opSide priceNew o)
+                            postOrderEffect $
+                                persistPositionOriginMaybe
+                                    mOps
+                                    (botTenantKey st)
+                                    args
+                                    (botSymbol st)
+                                    posNew
+                                    (botComboUuid st)
+                                    (orderIdFromOrderResult o)
+                                    now
+                        postOrderEffect $ webhookNotifyMaybe mWebhook (webhookEventBotOrder args (botSymbol st) opSide priceNew o)
 
                         let liveSym = fromMaybe "BTCUSDT" (argBinanceSymbol args)
                             liveTradeEvent =
@@ -16418,7 +16728,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                         case liveTradeEvent of
                             Nothing -> pure ()
                             Just (eventType, closeReason) ->
-                                emitLiveTradeNdjson (argTradeLog args) liveSym (T.unpack eventType) priceNew closeReason tradeLogRiskState
+                                postOrderEffect $ emitLiveTradeNdjson (argTradeLog args) liveSym (T.unpack eventType) priceNew closeReason tradeLogRiskState
 
                         pure
                             ( opsNew
@@ -16437,22 +16747,23 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
 
     case (botHaltReason st, haltReason2) of
         (Nothing, Just r) -> do
-            metricsRecordBotHalt metrics
-            journalWriteMaybe
-                mJournal
-                ( object
-                    [ "type" .= ("bot.halt" :: String)
-                    , "atMs" .= now
-                    , "symbol" .= botSymbol st
-                    , "market" .= marketCode (argBinanceMarket args)
-                    , "reason" .= r
-                    , "equity" .= eqFinal
-                    , "drawdown" .= drawdown
-                    , "dailyLoss" .= dailyLoss
-                    , "weeklyLoss" .= weeklyLoss
-                    , "consecutiveOrderErrors" .= orderErrors1
-                    ]
-                )
+            postOrderEffect $ metricsRecordBotHalt metrics
+            postOrderEffect $
+                journalWriteMaybe
+                    mJournal
+                    ( object
+                        [ "type" .= ("bot.halt" :: String)
+                        , "atMs" .= now
+                        , "symbol" .= botSymbol st
+                        , "market" .= marketCode (argBinanceMarket args)
+                        , "reason" .= r
+                        , "equity" .= eqFinal
+                        , "drawdown" .= drawdown
+                        , "dailyLoss" .= dailyLoss
+                        , "weeklyLoss" .= weeklyLoss
+                        , "consecutiveOrderErrors" .= orderErrors1
+                        ]
+                    )
             opsAppendMaybe
                 mOps
                 (Just (botTenantKey st))
@@ -16476,7 +16787,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 (activeComboUuid (botOpenTradeComboUuidMaybe openTrade') (botComboUuid st))
                 (Just (T.pack (botSymbol st)))
                 Nothing
-            webhookNotifyMaybe mWebhook (webhookEventBotHalt args (botSymbol st) r drawdown dailyLoss orderErrors1)
+            postOrderEffect $ webhookNotifyMaybe mWebhook (webhookEventBotHalt args (botSymbol st) r drawdown dailyLoss orderErrors1)
         _ -> pure ()
 
     let entryApplied = switchedApplied && posFinal /= 0 && posFinal /= prevPos
@@ -16900,6 +17211,27 @@ readBotStartupBoolEnv name mRaw =
         Just "off" -> pure (Just False)
         Just _ -> ioError (userError (name ++ " must be true/false/1/0"))
 
+-- | A loss limit given as a fraction of equity, strictly between 0 and 1. Empty disables.
+readBotStartupLossFractionEnv :: String -> Maybe String -> IO (Maybe Double)
+readBotStartupLossFractionEnv name mRaw =
+    case mRaw of
+        Nothing -> pure Nothing
+        Just raw ->
+            case readMaybe raw of
+                Just v | not (isNaN v || isInfinite v) && v > 0 && v < 1 -> pure (Just v)
+                _ -> ioError (userError (name ++ " must be a fraction strictly between 0 and 1 (for example 0.03)."))
+
+-- | Count-limit analogue of 'tightenExposureLimit': the smaller active limit wins; a ceiling is never cleared.
+tightenCountLimit :: Maybe Int -> Maybe Int -> Maybe Int
+tightenCountLimit ceiling requested =
+    case (active ceiling, active requested) of
+        (Nothing, r) -> r
+        (Just c, Nothing) -> Just c
+        (Just c, Just r) -> Just (min c r)
+  where
+    active (Just n) | n > 0 = Just n
+    active _ = Nothing
+
 readBotStartupPositiveIntEnv :: String -> Maybe String -> IO (Maybe Int)
 readBotStartupPositiveIntEnv name mRaw =
     case mRaw of
@@ -16925,6 +17257,9 @@ applyBotStartupEnvPreset args = do
     closeThresholdRaw <- lookupTrimmedEnv "TRADER_BOT_START_CLOSE_THRESHOLD"
     adoptionMaxPositionSizeCapRaw <- lookupTrimmedEnv "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP"
     maxGrossExposureRaw <- lookupTrimmedEnv "TRADER_BOT_MAX_GROSS_EXPOSURE"
+    maxDrawdownRaw <- lookupTrimmedEnv "TRADER_BOT_MAX_DRAWDOWN"
+    maxDailyLossRaw <- lookupTrimmedEnv "TRADER_BOT_MAX_DAILY_LOSS"
+    maxOrderErrorsRaw <- lookupTrimmedEnv "TRADER_BOT_MAX_ORDER_ERRORS"
     adoptionRelaxGatesRaw <- lookupTrimmedEnv "TRADER_BOT_START_ADOPTION_RELAX_GATES"
     adoptionRelaxTargetCountRaw <- lookupTrimmedEnv "TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT"
     executionMakerFirstRaw <- lookupTrimmedEnv "TRADER_EXECUTION_MAKER_FIRST"
@@ -16954,6 +17289,9 @@ applyBotStartupEnvPreset args = do
     mCloseThreshold <- readBotStartupThresholdEnv "TRADER_BOT_START_CLOSE_THRESHOLD" closeThresholdRaw
     mAdoptionMaxPositionSizeCap <- readBotStartupThresholdEnv "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP" adoptionMaxPositionSizeCapRaw
     mMaxGrossExposure <- readBotStartupNonNegativeDoubleEnv "TRADER_BOT_MAX_GROSS_EXPOSURE" maxGrossExposureRaw
+    mMaxDrawdown <- readBotStartupLossFractionEnv "TRADER_BOT_MAX_DRAWDOWN" maxDrawdownRaw
+    mMaxDailyLoss <- readBotStartupLossFractionEnv "TRADER_BOT_MAX_DAILY_LOSS" maxDailyLossRaw
+    mMaxOrderErrors <- readBotStartupPositiveIntEnv "TRADER_BOT_MAX_ORDER_ERRORS" maxOrderErrorsRaw
     mAdoptionRelaxGates <- readBotStartupBoolEnv "TRADER_BOT_START_ADOPTION_RELAX_GATES" adoptionRelaxGatesRaw
     mAdoptionRelaxTargetCount <- readBotStartupPositiveIntEnv "TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT" adoptionRelaxTargetCountRaw
     mExecutionMakerFirst <- readBotStartupBoolEnv "TRADER_EXECUTION_MAKER_FIRST" executionMakerFirstRaw
@@ -16979,6 +17317,9 @@ applyBotStartupEnvPreset args = do
                 , closeThresholdRaw
                 , adoptionMaxPositionSizeCapRaw
                 , maxGrossExposureRaw
+                , maxDrawdownRaw
+                , maxDailyLossRaw
+                , maxOrderErrorsRaw
                 , adoptionRelaxGatesRaw
                 , adoptionRelaxTargetCountRaw
                 , executionMakerFirstRaw
@@ -17001,6 +17342,11 @@ applyBotStartupEnvPreset args = do
                     case mMaxGrossExposure of
                         Nothing -> argMaxGrossExposure args
                         Just _ -> tightenExposureLimit mMaxGrossExposure (argMaxGrossExposure args)
+                , -- Fleet-level loss limits: every bot inherits them, and a combo or
+                  -- start request can tighten but never loosen or clear them.
+                  argMaxDrawdown = tightenExposureLimit mMaxDrawdown (argMaxDrawdown args)
+                , argMaxDailyLoss = tightenExposureLimit mMaxDailyLoss (argMaxDailyLoss args)
+                , argMaxOrderErrors = tightenCountLimit mMaxOrderErrors (argMaxOrderErrors args)
                 , argAdoptionRelaxGates = fromMaybe (argAdoptionRelaxGates args) mAdoptionRelaxGates
                 , argAdoptionRelaxTargetCount = fromMaybe (argAdoptionRelaxTargetCount args) mAdoptionRelaxTargetCount
                 , argExecutionMakerFirst = fromMaybe (argExecutionMakerFirst args) mExecutionMakerFirst
@@ -22135,20 +22481,28 @@ topComboPortfolioPnlScore combo =
                 (maybe 0 (\x -> x - 1) (topComboMetricDouble "finalEquity" combo))
                 (topComboMetricDouble "totalReturn" combo)
 
+{- | Lowest values a gate relaxation may reach. Relaxing exists to keep a few
+bots running when strict evidence is scarce; it must not admit combos whose
+edge is below venue costs, whose sample is a handful of trades, or whose
+sub-period Sharpe is negative on average. The minimum-edge floor is a cost
+floor and is never relaxed.
+-}
+relaxedAdoptionMinTradeCountFloor :: Int
+relaxedAdoptionMinTradeCountFloor = 10
+
+relaxedAdoptionMinWalkForwardSharpeMeanFloor :: Double
+relaxedAdoptionMinWalkForwardSharpeMeanFloor = 0
+
 relaxAdoptionEvidenceConfigForCombo :: AdoptionEvidenceConfig -> TopCombo -> AdoptionEvidenceConfig
 relaxAdoptionEvidenceConfigForCombo config combo =
     config
-        { aecMinEdgeFloor =
-            case topComboMinEdge combo of
-                Just x | isFiniteDouble x -> min (aecMinEdgeFloor config) x
-                _ -> aecMinEdgeFloor config
-        , aecMinTradeCount =
+        { aecMinTradeCount =
             case topComboMetricInt "tradeCount" combo of
-                Just n -> min (aecMinTradeCount config) (max 0 n)
+                Just n -> min (aecMinTradeCount config) (max relaxedAdoptionMinTradeCountFloor n)
                 Nothing -> aecMinTradeCount config
         , aecMinWalkForwardSharpeMean =
             case topComboWalkForwardSharpeMean combo of
-                Just x | isFiniteDouble x -> min (aecMinWalkForwardSharpeMean config) x
+                Just x | isFiniteDouble x -> min (aecMinWalkForwardSharpeMean config) (max relaxedAdoptionMinWalkForwardSharpeMeanFloor x)
                 _ -> aecMinWalkForwardSharpeMean config
         , aecMaxWalkForwardSharpeStd =
             case topComboWalkForwardSharpeStd combo of
@@ -25899,8 +26253,8 @@ argsFromApi baseArgs p = do
                 , argMinHoldBars = pick (apMinHoldBars p) (argMinHoldBars baseArgs)
                 , argCooldownBars = pick (apCooldownBars p) (argCooldownBars baseArgs)
                 , argMaxHoldBars = pickMaybe (apMaxHoldBars p) (argMaxHoldBars baseArgs)
-                , argMaxDrawdown = pickMaybe (apMaxDrawdown p) (argMaxDrawdown baseArgs)
-                , argMaxDailyLoss = pickMaybe (apMaxDailyLoss p) (argMaxDailyLoss baseArgs)
+                , argMaxDrawdown = tightenExposureLimit (argMaxDrawdown baseArgs) (pickMaybe (apMaxDrawdown p) (argMaxDrawdown baseArgs))
+                , argMaxDailyLoss = tightenExposureLimit (argMaxDailyLoss baseArgs) (pickMaybe (apMaxDailyLoss p) (argMaxDailyLoss baseArgs))
                 , argMaxWeeklyLoss = pickMaybe (apMaxWeeklyLoss p) (argMaxWeeklyLoss baseArgs)
                 , argRiskPerTrade = pickMaybe (apRiskPerTrade p) (argRiskPerTrade baseArgs)
                 , argMaxTradesPerDay = pickMaybe (apMaxTradesPerDay p) (argMaxTradesPerDay baseArgs)
@@ -25981,7 +26335,7 @@ argsFromApi baseArgs p = do
                 , argTriLayerPriceActionOppositeWickMax = max 0 (pick (apTriLayerPriceActionOppositeWickMax p) (argTriLayerPriceActionOppositeWickMax baseArgs))
                 , argTriLayerPriceActionBodyTolerance = max 0 (pick (apTriLayerPriceActionBodyTolerance p) (argTriLayerPriceActionBodyTolerance baseArgs))
                 , argLstmExitFlipBars = pick (apLstmExitFlipBars p) (argLstmExitFlipBars baseArgs)
-                , argMaxOrderErrors = pickMaybe (apMaxOrderErrors p) (argMaxOrderErrors baseArgs)
+                , argMaxOrderErrors = tightenCountLimit (argMaxOrderErrors baseArgs) (pickMaybe (apMaxOrderErrors p) (argMaxOrderErrors baseArgs))
                 , argPeriodsPerYear =
                     case apPeriodsPerYear p of
                         Nothing -> argPeriodsPerYear baseArgs
@@ -29601,6 +29955,10 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
 
     makerPollUs :: Int
     makerPollUs = max 1000 (argExecutionMakerPollMs args * 1000)
+    -- Cancel-and-read rounds allowed before giving up on confirming a
+    -- post-only order's terminal state (no market fallback after that).
+    makerSettleAttempts :: Int
+    makerSettleAttempts = 6
 
     waitForMakerEntry :: OrderSide -> IO (Either String ())
     waitForMakerEntry side =
@@ -29791,40 +30149,91 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                             resultFrom mi msg =
                                 let out0 = baseOut{aorSent = True, aorClientOrderId = Just cid, aorMessage = msg}
                                  in pure (maybe out0 (`applyOrderInfo` out0) mi)
-                        r <- trySync (placeFuturesPostOnlyLimitOrder env mode sym side qty px mReduceOnly (Just cid)) :: IO (Either SomeException BL.ByteString)
+                        -- Leftover post-only orders from an interrupted earlier attempt would
+                        -- fill later on top of this entry; clear them before posting a new one.
+                        _ <- trySync (cancelFuturesOpenOrdersByClientPrefix env sym "trader_mkr_") :: IO (Either SomeException Int)
+                        placed <- trySync (placeFuturesPostOnlyLimitOrder env mode sym side qty px mReduceOnly (Just cid)) :: IO (Either SomeException BL.ByteString)
+                        let terminalUnfilled s = s `elem` ["canceled", "cancelled", "expired", "rejected"]
+                            orderUnknown ex = "-2013" `isInfixOf` show ex || "Order does not exist" `isInfixOf` show ex
+                            noOrderUnconfirmed why =
+                                pure baseOut{aorClientOrderId = Just cid, aorMessage = "No order: maker entry " ++ why ++ "; no market fallback while the post-only order's state is unconfirmed."}
+                            -- The market fallback sends the full quantity, so it may only run
+                            -- once the venue has confirmed the post-only order is gone. A
+                            -- timeout or 5xx on the placement, or a failed cancel, proves
+                            -- nothing: the order may be resting and fill later.
+                            lookupOrder :: Int -> IO (Either Bool (Maybe BinanceOrderInfo))
+                            lookupOrder attempts = do
+                                infoOrErr <- trySync (fetchOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
+                                case infoOrErr of
+                                    Right body | Just info <- decodeOrderInfo body -> pure (Right (Just info))
+                                    Left ex
+                                        | orderUnknown ex ->
+                                            if attempts <= 1
+                                                then pure (Right Nothing)
+                                                else threadDelay makerPollUs >> lookupOrder (attempts - 1)
+                                    _ ->
+                                        if attempts <= 1
+                                            then pure (Left False)
+                                            else threadDelay makerPollUs >> lookupOrder (attempts - 1)
+                            -- Cancel, then read until the venue reports a terminal status.
+                            settle :: Int -> Maybe BinanceOrderInfo -> IO ApiOrderResult
+                            settle attempts mSeen = do
+                                _ <- trySync (cancelFuturesOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
+                                looked <- lookupOrder 2
+                                case looked of
+                                    Right (Just info)
+                                        | statusOf (Just info) == Just "filled" -> resultFrom (Just info) "Maker order filled."
+                                        | maybe False terminalUnfilled (statusOf (Just info)) ->
+                                            if filledOf (Just info) > 0
+                                                then resultFrom (Just info) "Maker order partially filled at timeout; remainder canceled."
+                                                else fallback "timed out unfilled"
+                                        | attempts > 1 -> threadDelay makerPollUs >> settle (attempts - 1) (Just info)
+                                        | filledOf (Just info) > 0 -> resultFrom (Just info) "Maker order partially filled; cancel unconfirmed."
+                                        | otherwise -> noOrderUnconfirmed "cancel unconfirmed"
+                                    Right Nothing ->
+                                        -- The venue does not know the order: it never rested.
+                                        if filledOf mSeen > 0 then resultFrom mSeen "Maker order partially filled." else fallback "not accepted"
+                                    Left _
+                                        | attempts > 1 -> threadDelay makerPollUs >> settle (attempts - 1) mSeen
+                                        | filledOf mSeen > 0 -> resultFrom mSeen "Maker order partially filled; final state unconfirmed."
+                                        | otherwise -> noOrderUnconfirmed "state unreadable"
+                            pollFrom mInfo0 = do
+                                start <- getPOSIXTime
+                                let poll = do
+                                        nowT <- getPOSIXTime
+                                        infoOrErr <- trySync (fetchOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
+                                        let mInfo = either (const Nothing) decodeOrderInfo infoOrErr <|> mInfo0
+                                        case statusOf mInfo of
+                                            Just "filled" -> resultFrom mInfo "Maker order filled."
+                                            Just s
+                                                | terminalUnfilled s ->
+                                                    if filledOf mInfo > 0
+                                                        then resultFrom mInfo "Maker order partially filled before terminal status."
+                                                        else fallback ("ended " ++ s ++ " unfilled")
+                                            _ ->
+                                                if floor ((nowT - start) * 1000000) >= (makerTimeoutUs :: Int)
+                                                    then settle makerSettleAttempts mInfo
+                                                    else threadDelay makerPollUs >> poll
+                                poll
+                        r <-
+                            case placed of
+                                Right placedBody -> pure (Right placedBody)
+                                Left placeEx -> do
+                                    -- Ambiguous: the venue may have accepted the order before the
+                                    -- request failed. Only a venue-confirmed unknown order is a
+                                    -- rejection; anything else is polled and settled by client id.
+                                    looked <- lookupOrder 3
+                                    pure $
+                                        case looked of
+                                            Right Nothing -> Left placeEx
+                                            _ -> Right BL.empty
                         case r of
                             Left ex -> fallback ("rejected: " ++ shortErr ex)
                             Right body -> do
                                 let mInfo0 = decodeOrderInfo body
                                 if statusOf mInfo0 == Just "expired" && filledOf mInfo0 <= 0
                                     then fallback "would cross the book"
-                                    else do
-                                        start <- getPOSIXTime
-                                        let terminalUnfilled s = s `elem` ["canceled", "cancelled", "expired", "rejected"]
-                                            poll = do
-                                                nowT <- getPOSIXTime
-                                                infoOrErr <- trySync (fetchOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
-                                                let mInfo = either (const Nothing) decodeOrderInfo infoOrErr
-                                                case statusOf mInfo of
-                                                    Just "filled" -> resultFrom mInfo "Maker order filled."
-                                                    Just s
-                                                        | terminalUnfilled s ->
-                                                            if filledOf mInfo > 0
-                                                                then resultFrom mInfo "Maker order partially filled before terminal status."
-                                                                else fallback ("ended " ++ s ++ " unfilled")
-                                                    _ ->
-                                                        if floor ((nowT - start) * 1000000) >= (makerTimeoutUs :: Int)
-                                                            then do
-                                                                _ <- trySync (cancelFuturesOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
-                                                                -- A fill can land between cancel and this fetch; the
-                                                                -- final read captures it.
-                                                                finalOrErr <- trySync (fetchOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
-                                                                let mFinal = either (const Nothing) decodeOrderInfo finalOrErr <|> mInfo
-                                                                if filledOf mFinal > 0
-                                                                    then resultFrom mFinal "Maker order partially filled at timeout; remainder canceled."
-                                                                    else fallback "timed out unfilled"
-                                                            else threadDelay makerPollUs >> poll
-                                        poll
+                                    else pollFrom mInfo0
 
     sendMarketOrder :: String -> OrderSide -> Maybe Double -> Maybe Double -> Maybe Bool -> IO ApiOrderResult
     sendMarketOrder = sendMarketOrderWithClientOrderId clientOrderId
@@ -30165,8 +30574,25 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                                     , aorMessage = aorMessage out ++ separator ++ "[" ++ evidence ++ "]"
                                                     }
 
+                    -- A filled entry without its stop is the worst state this path can
+                    -- leave behind, so a failed placement is retried before it is only
+                    -- reported. Re-placing is idempotent: the venue answers an existing
+                    -- close-position trigger with -4130, which counts as success.
                     placeProtectionOrders :: Int -> Double -> IO (Either String ())
-                    placeProtectionOrders protectDir entryPrice
+                    placeProtectionOrders protectDir entryPrice = go (3 :: Int)
+                      where
+                        go attemptsLeft = do
+                            r <- placeProtectionOrdersOnce protectDir entryPrice
+                            case r of
+                                Right () -> pure r
+                                Left e
+                                    | attemptsLeft > 1 -> threadDelay 750000 >> go (attemptsLeft - 1)
+                                    | otherwise -> do
+                                        hPutStrLn stderr ("PROTECTION_ORDERS_FAILED " ++ sym ++ ": position is open without exchange-side protection after 3 attempts: " ++ e)
+                                        pure (Left ("PROTECTION_ORDERS_FAILED " ++ e))
+
+                    placeProtectionOrdersOnce :: Int -> Double -> IO (Either String ())
+                    placeProtectionOrdersOnce protectDir entryPrice
                         | not protectionEnabled = pure (Right ())
                         | otherwise = do
                             ts <- getTimestampMs

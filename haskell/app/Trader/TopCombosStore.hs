@@ -1617,6 +1617,16 @@ comboParamString key val = do
              in if null raw then Nothing else Just raw
         _ -> Nothing
 
+{- | Whether a combo was scored under the conservative intrabar rule. When a
+bar touches both the stop and the take-profit the real fill order is unknown;
+a backtest that assumes the take-profit fills first is not deployable evidence.
+-}
+comboIntrabarFillConservative :: Aeson.Value -> Bool
+comboIntrabarFillConservative val =
+    case T.toLower . T.replace "_" "-" . T.strip . T.pack <$> comboParamString "intrabarFill" val of
+        Just fill -> fill `notElem` ["take-profit-first", "takeprofitfirst", "tp-first"]
+        Nothing -> True
+
 comboParamDouble :: String -> Aeson.Value -> Maybe Double
 comboParamDouble key val = do
     params <- comboMetricObject "params" val
@@ -1674,7 +1684,8 @@ comboProcessingTier val
     | comboMinEdgeMeetsAdoptionFloor (comboParamDouble "minEdge" val)
         && comboWalkForwardSharpeMeetsAdoptionFloor (comboWalkForwardSharpeMeanValue val)
         && comboWalkForwardSharpeStdMeetsAdoptionCeiling (comboWalkForwardSharpeStdValue val)
-        && comboOpenThresholdWithinAdoptionCeiling (comboTopLevelThreshold "openThreshold" val) =
+        && comboOpenThresholdWithinAdoptionCeiling (comboTopLevelThreshold "openThreshold" val)
+        && comboIntrabarFillConservative val =
         "deployable"
     | otherwise = "candidate"
   where
@@ -1724,6 +1735,7 @@ comboProcessingReasons val =
                 | not (comboWalkForwardSharpeStdMeetsAdoptionCeiling (Just sharpeStd)) -> ["walk-forward-std-above-ceiling"]
                 | otherwise -> []
         , ["open-threshold-above-ceiling" | not (comboOpenThresholdWithinAdoptionCeiling (comboTopLevelThreshold "openThreshold" val))]
+        , ["intrabar-take-profit-first" | not (comboIntrabarFillConservative val)]
         ]
 
 comboValidatedScore :: Aeson.Value -> Double

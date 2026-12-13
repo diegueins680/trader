@@ -2,6 +2,7 @@
 
 module Trader.BotSnapshotRecovery (
     TradeMemorySnapshotContext (..),
+    restoreRiskHaltFromStatus,
     restoreTradeMemoryFromStatus,
     snapshotMatchesTradeMemoryContext,
 ) where
@@ -11,6 +12,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Aeson.Types as AT
 import Data.Char (toLower)
+import Data.Int (Int64)
 import Data.Maybe (fromMaybe, mapMaybe)
 import qualified Data.Text as T
 import qualified Data.Vector as V
@@ -29,6 +31,40 @@ data TradeMemorySnapshotContext = TradeMemorySnapshotContext
     , tmscTradeLimit :: !Int
     }
     deriving (Eq, Show)
+
+{- | A loss-limit halt recorded by the previous session that must survive a
+restart. The live equity curve is session-scoped (it restarts at 1.0), so
+without this a redeploy silently re-arms a bot that had just hit its
+drawdown or daily-loss limit.
+
+* @MAX_DRAWDOWN@ persists until an operator clears it.
+* @MAX_DAILY_LOSS@ persists for the rest of the UTC day it tripped in.
+* @MAX_WEEKLY_LOSS@ persists for the rest of the 7-day bucket it tripped in.
+
+Other halts (order errors, invalid limits) are re-derived by the new
+session and are not restored. The buckets match the live bar handler's
+@openTime `div` period@ keys.
+-}
+restoreRiskHaltFromStatus :: TradeMemorySnapshotContext -> Int64 -> Aeson.Value -> Maybe (String, Int64)
+restoreRiskHaltFromStatus context nowMs statusValue
+    | not (snapshotMatchesTradeMemoryContext context statusValue) = Nothing
+    | otherwise =
+        case statusValue of
+            Aeson.Object o -> do
+                reason <- KM.lookup "haltReason" o >>= AT.parseMaybe Aeson.parseJSON
+                haltedAt <- KM.lookup "haltedAtMs" o >>= AT.parseMaybe Aeson.parseJSON
+                let dayMs = 86400000 :: Int64
+                    sameBucket period = haltedAt `div` period == nowMs `div` period
+                    keep =
+                        haltedAt > 0
+                            && haltedAt <= nowMs
+                            && case reason of
+                                "MAX_DRAWDOWN" -> True
+                                "MAX_DAILY_LOSS" -> sameBucket dayMs
+                                "MAX_WEEKLY_LOSS" -> sameBucket (7 * dayMs)
+                                _ -> False
+                if keep then Just (reason, haltedAt) else Nothing
+            _ -> Nothing
 
 snapshotMatchesTradeMemoryContext :: TradeMemorySnapshotContext -> Aeson.Value -> Bool
 snapshotMatchesTradeMemoryContext context statusValue =
