@@ -6473,6 +6473,8 @@ data BotController = BotController
     , bcManualInFlight :: IORef Int
     , bcDrain :: DrainController
     -- ^ Shutdown latch: once draining, no bot is published and no bot order decision is made.
+    , bcSupervisedTenant :: IORef (Maybe TenantKey)
+    -- ^ The tenant whose stopped workers the auto-start loop restarts; 'Nothing' when that loop is not running.
     , bcStartupExposure :: IORef [(TenantKey, String, Double)]
     -- ^ Exposure of startup entries placed by bots that are not published yet.
     --     A starting bot is invisible to 'botGetStates', so without this a second
@@ -7144,7 +7146,7 @@ botFeatureInputs st =
                 (Just (botVolumes st))
 
 newBotController :: DrainController -> IO BotController
-newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newIORef [] <*> newMVar ()
+newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newIORef Nothing <*> newIORef [] <*> newMVar ()
 
 emptyBotAdjustments :: BotAdjustments
 emptyBotAdjustments = BotAdjustments 0 0 0 0
@@ -10912,6 +10914,8 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
             putStrLn "Live bot auto-start disabled (TRADER_BOT_AUTOSTART=false)."
             forever (threadDelay (300 * 1000000))
         else do
+            -- Workers of this tenant that stop are restarted by this loop.
+            writeIORef (bcSupervisedTenant botCtrl) (Just tenantKey)
             symbolsOrErr <- resolveBotSymbolsAuto baseArgs
             let baseSymbols =
                     case symbolsOrErr of
@@ -15247,9 +15251,9 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
     sym <- botSymbol <$> readMVar stVar
     statusLogIntervalMs <- botStatusLogIntervalMsFromEnv
     lastStatusLogRef <- newIORef 0
-    -- Only the auto-start supervisor restarts a stopped worker.
-    autostartSupervised <- (`readEnvBool` True) <$> lookupEnv "TRADER_BOT_AUTOSTART"
     st0 <- readMVar stVar
+    -- Only the auto-start loop restarts a stopped worker, and only for its own tenant.
+    autostartSupervised <- (== Just (botTenantKey st0)) <$> readIORef (bcSupervisedTenant ctrl)
     intervalStudies <- newIORef (botIntervalStudies st0)
     now0 <- getTimestampMs
     botStatusLogMaybe mOps True st0
@@ -15354,7 +15358,7 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
                                             -- can never close the gap. Replaying the missed candles
                                             -- would place orders on stale bars; end this worker instead
                                             -- so the supervisor restarts it with rebuilt history. Without
-                                            -- the auto-start supervisor nothing would restart it, so the
+                                            -- that supervisor (other tenants, or auto-start off) nothing would restart it, so the
                                             -- worker keeps holding and stays visible to exposure checks.
                                             gapBeyondWindow =
                                                 autostartSupervised && lastSeen > 0 && length ks >= botPollKlineWindow && all (\k -> kOpenTime k > lastSeen) ks
