@@ -3031,6 +3031,7 @@ data OptimizerArgs = OptimizerArgs
     , oaSearchMaxWfSharpeStd :: !Double
     , oaWfSharpeStdScorePenalty :: !Double
     , oaWfSharpeTrialsHaircut :: !Double
+    , oaWfSharpeTrialsPrior :: !Int
     , oaTuneObjective :: !String
     , oaTunePenaltyMaxDrawdown :: !Double
     , oaTunePenaltyTurnover :: !Double
@@ -6634,6 +6635,9 @@ runOptimizer args0 = do
                                                                                     else max maxWfSharpeStd raw
                                                                         wfSharpeStdScorePenalty = max 0 (oaWfSharpeStdScorePenalty args)
                                                                         wfSharpeTrialsHaircut = max 0 (oaWfSharpeTrialsHaircut args)
+                                                                        -- Selection happens over every trial ever scored on this
+                                                                        -- symbol/interval window, not just this invocation's.
+                                                                        haircutTrials = trials + max 0 (oaWfSharpeTrialsPrior args)
                                                                         priorTrials =
                                                                             selectOptimizerPriorTrials
                                                                                 args
@@ -7149,7 +7153,7 @@ runOptimizer args0 = do
                                                                                                                                                                                                                                     Just wfSummary ->
                                                                                                                                                                                                                                         let wfSharpeMean = metricFloat (Just wfSummary) "sharpeMean" 0
                                                                                                                                                                                                                                             wfSharpeStd = metricFloat (Just wfSummary) "sharpeStd" 0
-                                                                                                                                                                                                                                         in if minWfSharpeMean > 0 && deflatedWfSharpeMean wfSharpeTrialsHaircut trials (wfEvaluatedFolds (trStdoutJson tr0) (tpWalkForwardFolds (trParams tr0))) wfSharpeMean wfSharpeStd < minWfSharpeMean
+                                                                                                                                                                                                                                         in if minWfSharpeMean > 0 && deflatedWfSharpeMean wfSharpeTrialsHaircut haircutTrials (wfEvaluatedFolds (trStdoutJson tr0) (tpWalkForwardFolds (trParams tr0))) wfSharpeMean wfSharpeStd < minWfSharpeMean
                                                                                                                                                                                                                                                 then (False, Just (printf "wfSharpeMean<%.3f" minWfSharpeMean), Nothing)
                                                                                                                                                                                                                                                 else
                                                                                                                                                                                                                                                     if maxWfSharpeStd > 0 && wfSharpeStd > maxWfSharpeStd

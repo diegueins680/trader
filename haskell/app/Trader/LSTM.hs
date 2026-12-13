@@ -301,7 +301,12 @@ trainLoop cfg d hidden trainSet valSet initFlat =
 
         go epoch flat m v bestFlat bestValLoss wait history =
             if epoch > maxEpochs
-                then (bestFlat, reverse history)
+                then
+                    -- The last optimizer step produced weights no epoch has
+                    -- scored yet; keep them when they beat the best seen.
+                    let finalValLoss :: Double
+                        finalValLoss = realToFrac (lossFromFlatWeightedDV d hidden (if null valSet then trainSet else valSet) flat)
+                     in (if finalValLoss < bestValLoss then flat else bestFlat, reverse history)
                 else
                     let trainLoss = realToFrac (lossFromFlatWeightedDV d hidden trainSet flat)
                         valLoss = if null valSet then trainLoss else realToFrac (lossFromFlatWeightedDV d hidden valSet flat)

@@ -36,7 +36,7 @@ import Trader.App.Env (canonicalizeUuidEnvValues)
 import Trader.App.Runtime (hashKeyHex, resolveTenantKeyFromParams, resolveTenantKeyFromPlatformParams, tenantKeyFromBinanceKeys, tenantKeyFromCoinbaseKeys)
 import Trader.Binance (BinanceTrade (..), FuturesPositionRisk (..), Kline (..), binanceExceptionSummary, futuresPositionRiskLeverageSane)
 import Trader.BinanceTradeAnalysis (attachBinanceTradeMaxPnl, binanceTradeMaxPnlKlineRanges)
-import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreTradeMemoryFromStatus)
+import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreRiskHaltFromStatus, restoreTradeMemoryFromStatus)
 import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
 import Trader.CapitalPreservation (
     CapitalPreservationConfig (..),
@@ -559,6 +559,7 @@ import Trader.Trading (
     StepMeta (..),
     Trade (..),
     TradeEntrySource (..),
+    armedMinExpectancy,
     defaultTriLayerPriceActionBodyOpenThresholdMult,
     desiredSide1,
     edgeHeadroomOk,
@@ -625,6 +626,8 @@ main = do
     testMarketContextAlignsPeerKlinesByOpenTime
     testOrderIntentUsesCloseDirectionForExistingPositions
     testVolConfHoldPreservesLivePosition
+    testRiskHaltSurvivesRestart
+    testMinExpectancyArmsAfterWarmup
     testLongShortFlipCountsExitAndEntryTurnover
     testIntrabarTakeProfitUsesExitBarCost
     testIntrabarRoundTripRecordsExposure
@@ -10507,6 +10510,58 @@ testReduceOnlyPartialTakeProfitTerminalCancelScenario = do
     assert
         "the canonical halt path still flattens the remaining long after a terminal partial take-profit"
         (lrhaExitReason halt == Just ExitMaxDrawdown && lrhaDesiredPosition halt == 0 && lrhaOrderDirection halt == Just (-1))
+
+testRiskHaltSurvivesRestart :: IO ()
+testRiskHaltSurvivesRestart = do
+    let context =
+            TradeMemorySnapshotContext
+                { tmscSymbol = "BTCUSDT"
+                , tmscInterval = "6h"
+                , tmscMarket = "futures"
+                , tmscMethod = "ta_best"
+                , tmscTradeLimit = 10
+                }
+        dayMs = 86400000 :: Int64
+        haltedAt = 20000 * dayMs + 1000
+        status :: String -> String -> Aeson.Value
+        status sym reason =
+            Aeson.object
+                [ "symbol" .= sym
+                , "interval" .= ("6h" :: String)
+                , "market" .= ("futures" :: String)
+                , "method" .= ("ta_best" :: String)
+                , "haltReason" .= reason
+                , "haltedAtMs" .= haltedAt
+                ]
+        restore now reason = restoreRiskHaltFromStatus context now (status "BTCUSDT" reason)
+        otherStrategy = context{tmscMethod = "ta_regime_switch", tmscInterval = "1d"}
+    assert
+        "a drawdown halt survives a restart however much later it happens"
+        (restore (haltedAt + 400 * dayMs) "MAX_DRAWDOWN" == Just ("MAX_DRAWDOWN", haltedAt))
+    assert
+        "a daily-loss halt survives a restart within its UTC day and expires the next day"
+        (restore (haltedAt + 3600000) "MAX_DAILY_LOSS" == Just ("MAX_DAILY_LOSS", haltedAt) && isNothing (restore (haltedAt + dayMs) "MAX_DAILY_LOSS"))
+    assert
+        "a loss halt survives adopting a different method or interval for the same symbol and market"
+        (restoreRiskHaltFromStatus otherStrategy (haltedAt + 1) (status "BTCUSDT" "MAX_DRAWDOWN") == Just ("MAX_DRAWDOWN", haltedAt))
+    assert
+        "a weekly-loss halt expires when its seven-day bucket ends"
+        (isNothing (restore (haltedAt + 8 * dayMs) "MAX_WEEKLY_LOSS"))
+    assert
+        "order-error halts, future-dated halts and other bots' snapshots are not restored"
+        ( isNothing (restore (haltedAt + 1) "MAX_ORDER_ERRORS")
+            && isNothing (restore (haltedAt - 1) "MAX_DRAWDOWN")
+            && isNothing (restoreRiskHaltFromStatus context (haltedAt + 1) (status "ETHUSDT" "MAX_DRAWDOWN"))
+        )
+
+testMinExpectancyArmsAfterWarmup :: IO ()
+testMinExpectancyArmsAfterWarmup = do
+    assert
+        "a minimum-expectancy limit is withheld until the trade history can evaluate it"
+        (isNothing (armedMinExpectancy (Just 0.001) Nothing))
+    assert
+        "a minimum-expectancy limit is in force once expectancy is evaluable"
+        (armedMinExpectancy (Just 0.001) (Just (-0.002)) == Just 0.001 && isNothing (armedMinExpectancy Nothing (Just 0.1)))
 
 testSnapshotRestartRestoresMemoryWithoutExposureScenario :: IO ()
 testSnapshotRestartRestoresMemoryWithoutExposureScenario = do
