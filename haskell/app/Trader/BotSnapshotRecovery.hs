@@ -46,11 +46,13 @@ session and are not restored. The buckets match the live bar handler's
 @openTime `div` period@ keys.
 -}
 restoreRiskHaltFromStatus :: TradeMemorySnapshotContext -> Int64 -> Aeson.Value -> Maybe (String, Int64)
-restoreRiskHaltFromStatus context nowMs statusValue
-    | not (snapshotMatchesTradeMemoryContext context statusValue) = Nothing
-    | otherwise =
-        case statusValue of
-            Aeson.Object o -> do
+restoreRiskHaltFromStatus context nowMs statusValue =
+    case statusValue of
+        Aeson.Object o
+            -- A loss halt belongs to the account's symbol and market, not to the
+            -- strategy: adopting a different method or interval must not clear it.
+            | getText o "symbol" /= Just (tmscSymbol context) || getText o "market" /= Just (tmscMarket context) -> Nothing
+            | otherwise -> do
                 reason <- KM.lookup "haltReason" o >>= AT.parseMaybe Aeson.parseJSON
                 haltedAt <- KM.lookup "haltedAtMs" o >>= AT.parseMaybe Aeson.parseJSON
                 let dayMs = 86400000 :: Int64
@@ -64,7 +66,10 @@ restoreRiskHaltFromStatus context nowMs statusValue
                                 "MAX_WEEKLY_LOSS" -> sameBucket (7 * dayMs)
                                 _ -> False
                 if keep then Just (reason, haltedAt) else Nothing
-            _ -> Nothing
+        _ -> Nothing
+  where
+    getText :: Aeson.Object -> Aeson.Key -> Maybe String
+    getText o key = KM.lookup key o >>= AT.parseMaybe Aeson.parseJSON
 
 snapshotMatchesTradeMemoryContext :: TradeMemorySnapshotContext -> Aeson.Value -> Bool
 snapshotMatchesTradeMemoryContext context statusValue =

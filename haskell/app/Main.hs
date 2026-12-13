@@ -6473,6 +6473,11 @@ data BotController = BotController
     , bcManualInFlight :: IORef Int
     , bcDrain :: DrainController
     -- ^ Shutdown latch: once draining, no bot is published and no bot order decision is made.
+    , bcStartupExposure :: IORef [(TenantKey, String, Double)]
+    -- ^ Exposure of startup entries placed by bots that are not published yet.
+    --     A starting bot is invisible to 'botGetStates', so without this a second
+    --     start or a candle entry would not count the first bot's filled entry.
+    --     Written under 'bcEntryLock'; removed when the bot publishes or its start fails.
     , bcEntryLock :: MVar ()
     -- ^ Serialises each bot's read-peers -> decide -> order -> publish sequence.
     --     Fleet exposure limits are checked against the other bots' published
@@ -7139,7 +7144,7 @@ botFeatureInputs st =
                 (Just (botVolumes st))
 
 newBotController :: DrainController -> IO BotController
-newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newMVar ()
+newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newIORef [] <*> newMVar ()
 
 emptyBotAdjustments :: BotAdjustments
 emptyBotAdjustments = BotAdjustments 0 0 0 0
@@ -10793,10 +10798,11 @@ botStartWorker mOps metrics mJournal mWebhook mBotStateDir topCombosStore limits
                             argsFinal
                             settings
                             nowStart
-                    initBotState (botStartupEntryGuard ctrl tenantKey argsFinal) (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) (recordBotStartupOrders mOps metrics mJournal mWebhook) sym
+                    initBotState (botStartupEntryGuard ctrl tenantKey sym argsFinal) (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) (recordBotStartupOrders mOps metrics mJournal mWebhook) sym
     r <- trySync (doStart args) :: IO (Either SomeException BotState)
     case r of
         Left ex -> do
+            clearStartupReservedExposure ctrl tenantKey sym
             now <- getTimestampMs
             journalWriteMaybe mJournal (object ["type" .= ("bot.start_failed" :: String), "atMs" .= now, "error" .= show ex])
             opsAppendMaybe
@@ -10872,6 +10878,8 @@ botStartWorker mOps metrics mJournal mWebhook mBotStateDir topCombosStore limits
                                         pure (HM.insert tenantKey tenantMap' mrt, True)
                                 _ -> pure (mrt, False)
                         Nothing -> pure (mrt, False)
+            -- Published (the state now carries the exposure) or abandoned: either way the reservation ends.
+            clearStartupReservedExposure ctrl tenantKey sym
             if startOk
                 then botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stopSig mOptimizerPending
                 else case mOptimizerRt of
@@ -11643,12 +11651,13 @@ botStateOpenExposure st =
                 Just ot -> max 0 (botOpenSize ot)
                 Nothing -> max 0 (argMaxPositionSize (botArgs st))
 
-botStartupEntryGuard :: BotController -> TenantKey -> Args -> StartupEntryGuard
-botStartupEntryGuard ctrl tenantKey args =
+botStartupEntryGuard :: BotController -> TenantKey -> String -> Args -> StartupEntryGuard
+botStartupEntryGuard ctrl tenantKey sym args =
     StartupEntryGuard $ \entrySize placeEntry ->
         withMVar (bcEntryLock ctrl) $ \_ -> do
             peers <- botGetStates ctrl tenantKey
-            let grossNow = sum (map botStateOpenExposure peers)
+            reserved <- botStartupReservedExposure ctrl tenantKey
+            let grossNow = sum (map botStateOpenExposure peers) + reserved
                 blocked =
                     case argMaxGrossExposure args of
                         Just lim | lim > 0 -> grossNow + max 0 entrySize > lim
@@ -11662,7 +11671,22 @@ botStartupEntryGuard ctrl tenantKey args =
                             (max 0 entrySize)
                         )
                     pure Nothing
-                else Just <$> placeEntry
+                else do
+                    out <- placeEntry
+                    -- Reserve the entry until this bot is published, whatever the fill.
+                    atomicModifyIORef' (bcStartupExposure ctrl) (\rs -> ((tenantKey, normalizeSymbol sym, max 0 entrySize) : rs, ()))
+                    pure (Just out)
+
+-- | Exposure reserved by startup entries of bots that are not published yet.
+botStartupReservedExposure :: BotController -> TenantKey -> IO Double
+botStartupReservedExposure ctrl tenantKey = do
+    reservations <- readIORef (bcStartupExposure ctrl)
+    pure (sum [size | (tenant, _, size) <- reservations, tenant == tenantKey])
+
+-- | Drop a bot's startup reservation: it is published (its state now carries the exposure) or its start failed.
+clearStartupReservedExposure :: BotController -> TenantKey -> String -> IO ()
+clearStartupReservedExposure ctrl tenantKey sym =
+    atomicModifyIORef' (bcStartupExposure ctrl) (\rs -> ([r | r@(tenant, s, _) <- rs, not (tenant == tenantKey && s == normalizeSymbol sym)], ()))
 
 initBotState :: StartupEntryGuard -> DrainController -> Maybe FilePath -> Maybe OpsStore -> TenantKey -> Args -> BotSettings -> Maybe Text -> Maybe Text -> Maybe PortfolioCapitalPreservationReport -> (BotState -> IO ()) -> String -> IO BotState
 initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings mComboUuid originIp mStartupPortfolioCapitalPreservation recordStartupOrders sym = do
@@ -12086,13 +12110,14 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
                 if argPositioning args == LongShort && desiredPosSignal == 0 && startPos0 /= 0
                     then Just <$> placeBotCloseIfEnabled drain args settings latestOrder env sym
                     else
-                        if startPos0 == 0 && desiredPosSignal /= 0
-                            then
-                                if isJust restoredRiskHalt
-                                    then pure Nothing -- still halted from the previous session
-                                    else -- A fresh entry at startup obeys the same fleet exposure ceiling as a candle entry.
+                        if isJust restoredRiskHalt
+                            then -- Still halted from the previous session: no entry and no reversal (a reversal opens new exposure).
+                                pure Nothing
+                            else
+                                if startPos0 == 0 && desiredPosSignal /= 0
+                                    then -- A fresh entry at startup obeys the same fleet exposure ceiling as a candle entry.
                                         segGuardedEntry startupEntryGuard entrySize (placeIfEnabled drain args settings latestOrder env sym)
-                            else Just <$> placeIfEnabled drain args settings latestOrder env sym
+                                    else Just <$> placeIfEnabled drain args settings latestOrder env sym
 
     let qtyEps = 1e-9
         isPositiveQty q = q > qtyEps
@@ -12130,7 +12155,7 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
         -- The exposure ceiling or a restored halt withheld the startup entry:
         -- nothing was sent, so nothing filled (paper mode included).
         startupEntryWithheld =
-            wantSwitch && not drainingAtStart && startPos0 == 0 && desiredPosSignal /= 0 && isNothing mOrder
+            wantSwitch && not drainingAtStart && isNothing mOrder
         executedQtyRaw
             | startupEntryWithheld = 0
             | not wantSwitch || drainingAtStart = 0
@@ -14427,7 +14452,7 @@ autoOptimizerLoop drain baseArgs mStateSyncTarget mOps mJournal optimizerTmp top
                                                                                     case adoptOverride of
                                                                                         Nothing -> args ++ pLongShortArgs ++ pCostAwareEdgeArgs
                                                                                         Just pLongShort -> args ++ ["--p-long-short", show pLongShort] ++ pCostAwareEdgeArgs
-                                                                                mkCliArgs outPath seedVal trialsVal timeoutVal minRoundTripsVal minExposureVal minSharpeVal minCalmarVal extraArgs =
+                                                                                mkCliArgs priorTrialsVal outPath seedVal trialsVal timeoutVal minRoundTripsVal minExposureVal minSharpeVal minCalmarVal extraArgs =
                                                                                     appendPositioning $
                                                                                         [ "--data"
                                                                                         , csvPath
@@ -14494,7 +14519,7 @@ autoOptimizerLoop drain baseArgs mStateSyncTarget mOps mJournal optimizerTmp top
                                                                                                , "--wf-sharpe-trials-haircut"
                                                                                                , show wfSharpeTrialsHaircut
                                                                                                , "--wf-sharpe-trials-prior"
-                                                                                               , show (priorTrials :: Int)
+                                                                                               , show (priorTrialsVal :: Int)
                                                                                                , "--binary"
                                                                                                , exePath
                                                                                                , "--disable-lstm-persistence"
@@ -14569,9 +14594,10 @@ autoOptimizerLoop drain baseArgs mStateSyncTarget mOps mJournal optimizerTmp top
                                                                                         -- band belongs only to recovery; applying it here too
                                                                                         -- made both passes repeat the same zero-trade search.
                                                                                         ++ liveGapWeightArgs
-                                                                                cliArgs = mkCliArgs recordsPath seed trials timeoutSec minRoundTrips minExposure minSharpe minCalmar primaryMethodArgs
+                                                                                cliArgs = mkCliArgs priorTrials recordsPath seed trials timeoutSec minRoundTrips minExposure minSharpe minCalmar primaryMethodArgs
                                                                                 recoveryCliArgs =
                                                                                     mkCliArgs
+                                                                                        (priorTrials + trials)
                                                                                         recoveryRecordsPath
                                                                                         recoverySeed
                                                                                         discoveryRecoveryTrials
@@ -15210,6 +15236,8 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
     sym <- botSymbol <$> readMVar stVar
     statusLogIntervalMs <- botStatusLogIntervalMsFromEnv
     lastStatusLogRef <- newIORef 0
+    -- Only the auto-start supervisor restarts a stopped worker.
+    autostartSupervised <- (`readEnvBool` True) <$> lookupEnv "TRADER_BOT_AUTOSTART"
     st0 <- readMVar stVar
     intervalStudies <- newIORef (botIntervalStudies st0)
     now0 <- getTimestampMs
@@ -15314,9 +15342,11 @@ botLoop mOps metrics mJournal mWebhook mBotStateDir topCombosCtx ctrl stVar stop
                                             -- candle: the outage was longer than the window, so waiting
                                             -- can never close the gap. Replaying the missed candles
                                             -- would place orders on stale bars; end this worker instead
-                                            -- so the supervisor restarts it with rebuilt history.
+                                            -- so the supervisor restarts it with rebuilt history. Without
+                                            -- the auto-start supervisor nothing would restart it, so the
+                                            -- worker keeps holding and stays visible to exposure checks.
                                             gapBeyondWindow =
-                                                lastSeen > 0 && length ks >= botPollKlineWindow && all (\k -> kOpenTime k > lastSeen) ks
+                                                autostartSupervised && lastSeen > 0 && length ks >= botPollKlineWindow && all (\k -> kOpenTime k > lastSeen) ks
                                         _ <- swapMVar stVar stBlocked
                                         persistBotStatusMaybe mBotStateDir stBlocked
                                         logStatusIfDue stBlocked
@@ -15705,12 +15735,20 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                     , hiVolTarget = max 0 (fromMaybe 0 (argVolTarget args))
                     , hiLeverage = 0
                     }
+        -- A daily or weekly loss halt lasts for the period it tripped in.
+        priorHaltExpired =
+            case (botHaltReason st, botHaltedAtMs st) of
+                (Just "MAX_DAILY_LOSS", Just haltedAt) -> haltedAt `div` dayMs /= now `div` dayMs
+                (Just "MAX_WEEKLY_LOSS", Just haltedAt) -> haltedAt `div` weekMs /= now `div` weekMs
+                _ -> False
+        priorHaltReason = if priorHaltExpired then Nothing else botHaltReason st
+        priorHaltedAt = if priorHaltExpired then Nothing else botHaltedAtMs st
         riskHaltReason =
-            if isJust (botHaltReason st)
+            if isJust priorHaltReason
                 then Nothing
                 else exitReasonCode <$> lrhaExitReason canonicalRiskHalt
-        haltReason1 = botHaltReason st <|> riskHaltReason
-        haltedAt1 = botHaltedAtMs st <|> (if isJust riskHaltReason then Just now else Nothing)
+        haltReason1 = priorHaltReason <|> riskHaltReason
+        haltedAt1 = priorHaltedAt <|> (if isJust riskHaltReason then Just now else Nothing)
         halted = isJust haltReason1
         tradeLogRiskState =
             mkTradeLogRiskState
@@ -15776,6 +15814,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 Just <$> fineTuneBotLstmWithClosedTrades args settings lookback (botTrades st) (normState, obsAll', lstmModel0)
 
     allStates <- botGetStates ctrl (botTenantKey st)
+    startupReservedExposure <- botStartupReservedExposure ctrl (botTenantKey st)
     comboFreshForLive <- botCurrentComboFreshForLive (tcbcOps topCombosCtx) (tcbcStore topCombosCtx) now st
 
     latest0Base <-
@@ -16123,7 +16162,7 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
             let s = positionSizeFor st'
              in fromIntegral (positionNow st') * s
         grossExposureNow =
-            sum [abs (signedSizeFor s) | s <- allStates]
+            sum [abs (signedSizeFor s) | s <- allStates] + startupReservedExposure
         netExposureNow =
             sum [signedSizeFor s | s <- allStates]
         baseExposureNow =

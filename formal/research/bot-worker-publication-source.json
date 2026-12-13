@@ -5,7 +5,7 @@
   "supportHashes": {
     "haskell/test/Trader/Test/WorkerPublication.hs": "27a9f405c1569354bfb380fcdc1e7aae0d3f42d718491d15d64176fb06a1d908",
     "haskell/trader.cabal": "6549d2da5f464e77d597b2dddcf883a943d3d8b545db6dfc8b32527e64c8edfe",
-    "haskell/test/TestMain.hs": "5527adf2f1e5b75c846cf7876fdf9603f790a0a9a64b23f6064993944f721163",
+    "haskell/test/TestMain.hs": "4099322de5b4909fecf076032d2b75df1bae0227850ea6db0ea0069d80722c5c",
     "formal/research/bot-worker-publication-legacy.json": "9958775abab9f15de1b58201771232467644404839e0799ae153f1fd1e5b5f46"
   }
 }

@@ -10534,12 +10534,16 @@ testRiskHaltSurvivesRestart = do
                 , "haltedAtMs" .= haltedAt
                 ]
         restore now reason = restoreRiskHaltFromStatus context now (status "BTCUSDT" reason)
+        otherStrategy = context{tmscMethod = "ta_regime_switch", tmscInterval = "1d"}
     assert
         "a drawdown halt survives a restart however much later it happens"
         (restore (haltedAt + 400 * dayMs) "MAX_DRAWDOWN" == Just ("MAX_DRAWDOWN", haltedAt))
     assert
         "a daily-loss halt survives a restart within its UTC day and expires the next day"
         (restore (haltedAt + 3600000) "MAX_DAILY_LOSS" == Just ("MAX_DAILY_LOSS", haltedAt) && isNothing (restore (haltedAt + dayMs) "MAX_DAILY_LOSS"))
+    assert
+        "a loss halt survives adopting a different method or interval for the same symbol and market"
+        (restoreRiskHaltFromStatus otherStrategy (haltedAt + 1) (status "BTCUSDT" "MAX_DRAWDOWN") == Just ("MAX_DRAWDOWN", haltedAt))
     assert
         "a weekly-loss halt expires when its seven-day bucket ends"
         (isNothing (restore (haltedAt + 8 * dayMs) "MAX_WEEKLY_LOSS"))
