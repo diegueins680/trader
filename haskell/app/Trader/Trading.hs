@@ -414,13 +414,14 @@ then pays one side of costs.
 
 Arguments: stop-loss and take-profit fractions, +1 long or -1 short, entry
 price, last marked price, position size, one-side cost fraction for that size,
-last marked equity, and the closed candle's high, low and close. The fee is
+last marked equity, and the closed candle's open, high, low and close. A stop
+the candle gapped through is booked at the open. The fee is
 reported in equity units, as the simulator's trades report it. Non-finite or
 non-positive inputs fall back to the last marked price, so the result is always
 finite and never above what the inputs support.
 -}
-exchangeCloseBooking :: Maybe Double -> Maybe Double -> Int -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> ExchangeCloseBooking
-exchangeCloseBooking mStopLoss mTakeProfit dir entryPx lastPx size costFrac lastEq barHigh barLow barClose =
+exchangeCloseBooking :: Maybe Double -> Maybe Double -> Int -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> ExchangeCloseBooking
+exchangeCloseBooking mStopLoss mTakeProfit dir entryPx lastPx size costFrac lastEq barOpen barHigh barLow barClose =
     ExchangeCloseBooking
         { ecbExitPrice = exitPx
         , ecbExitEquity = exitEq
@@ -436,11 +437,16 @@ exchangeCloseBooking mStopLoss mTakeProfit dir entryPx lastPx size costFrac last
     long = dir >= 0
     stopLevel = level mStopLoss (if long then -1 else 1)
     targetLevel = level mTakeProfit (if long then 1 else -1)
+    -- A candle that opens beyond the stop fills at the open, not at the level.
+    stopFill lvl
+        | not (ok barOpen) = lvl
+        | long = min lvl barOpen
+        | otherwise = max lvl barOpen
     stopHit lvl = if long then ok barLow && barLow <= lvl else ok barHigh && barHigh >= lvl
     targetHit lvl = if long then ok barHigh && barHigh >= lvl else ok barLow && barLow <= lvl
     (exitPx0, reason) =
         case (stopLevel, targetLevel) of
-            (Just lvl, _) | stopHit lvl -> (lvl, ExitStopLoss)
+            (Just lvl, _) | stopHit lvl -> (stopFill lvl, ExitStopLoss)
             (_, Just lvl) | targetHit lvl -> (lvl, ExitTakeProfit)
             _ -> (barClose, ExitOther "EXCHANGE_RECONCILE")
     exitPx = if ok exitPx0 then exitPx0 else lastPx
