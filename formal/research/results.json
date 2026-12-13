@@ -389,7 +389,7 @@
       "scope": "every Haskell module under haskell/app: no exception-capturing combinator is imported outside Trader.App.AsyncSafe and the async-filtering BacktestGate; the compiler rejects any other capture",
       "sites": {
         "catchSync": 4,
-        "trySync": 211
+        "trySync": 212
       },
       "status": "exhaustively_checked"
     }
@@ -933,7 +933,7 @@
     "sourceHashes": {
       "haskell/app/AnalyzeCloseTimingMain.hs": "0a26fb0d4f4b7ad225314f56254a3cf38588c93f057441f6c4c578deeda36c0d",
       "haskell/app/LstmBench.hs": "85e5dec7e32e2277b063dc72c091796bd9d30df1a47ba6baaf841680c61464e0",
-      "haskell/app/Main.hs": "6b3f6f862dc8c7095a9fb707ce186ed64826d88d35a9cd77e785ba13762bea3d",
+      "haskell/app/Main.hs": "ca4b07fdcfa0b3c23326c3bfab6bb52c8b47cb965b1a9258d5459ccce3524aff",
       "haskell/app/MergeTopCombosMain.hs": "5b35284f4d1e94e47857f053197b72ad84584ca4304614c2d5ac59852283910e",
       "haskell/app/OptimizeEquityMain.hs": "f9d07d54fde799c1fd594afc95f6cfe33047f6f2e7ad49d684aa70dc8563c717",
       "haskell/app/OutboxPublisherMain.hs": "3d99e4fb0e4c6d80ea957e0cceeb006c4f172f28a3fe9a062f4f2ad391a432aa",
@@ -2255,7 +2255,7 @@
     "smt": {
       "F-INVENTORY-READINESS-PREDICATE": "unsat"
     },
-    "sourceHash": "6b3f6f862dc8c7095a9fb707ce186ed64826d88d35a9cd77e785ba13762bea3d"
+    "sourceHash": "ca4b07fdcfa0b3c23326c3bfab6bb52c8b47cb965b1a9258d5459ccce3524aff"
   },
   "lifecycleStage": {
     "conformance": {
@@ -2741,7 +2741,7 @@
         "test-order-probe"
       ],
       "sha256": {
-        "haskell/app/Main.hs": "6b3f6f862dc8c7095a9fb707ce186ed64826d88d35a9cd77e785ba13762bea3d",
+        "haskell/app/Main.hs": "ca4b07fdcfa0b3c23326c3bfab6bb52c8b47cb965b1a9258d5459ccce3524aff",
         "haskell/app/Trader/App/ManualTradeOwnership.hs": "3a5e32049c06d55ae1a05d653fb9642bb4d5e0cc8232fbf1668b338b25a889a1"
       },
       "status": "exhaustively_checked"
@@ -4461,7 +4461,7 @@
     "formal/research/WorkerRegistry.hs": "da3bf9285ca80653aa0da61c6f6b1a523ae06da3b12cb699f1c44656610ce7f4",
     "formal/research/accounting-reconciliation-contract.md": "da2f48c99730625161e11fcede5edee9ecf3d3a890003570230cad3050ff724e",
     "formal/research/admission-progress-contract.md": "55f4c29b69773009b831936af2dc732d11f6c1193fd1b7726b1f2a3e474ebd50",
-    "formal/research/admission-progress-source.json": "eb82abe73ac7fdfe575df050c92e76c5f909ec68ace5c067d9748d07cf07b311",
+    "formal/research/admission-progress-source.json": "870895540ec2c680f8c31ef2d76be3ddc973f6bf4cb5e0c6372ae1adce7e8936",
     "formal/research/artifact-admission-contract.md": "e94a27b55dd57d55d537d6858ef10b804dab160e17678295e2d90bd715a3b15f",
     "formal/research/artifact-composition-contract.md": "465ed8fd5c7371f3cbde6f47303e9093b99949de833cacc95127751ed8e6685c",
     "formal/research/artifact-composition-source.json": "97173e9a93d3cf3d7636ea625091c168ec4e6fb3a8b3c411cbd7b6a8834d217a",
@@ -4469,20 +4469,20 @@
     "formal/research/artifact-legacy-loader.json": "70b0d6100c25a6c4af88c31ad600a41d000fd0fcdf5a1a46117c7a7630f7dc8b",
     "formal/research/async-job-admission-contract.md": "da92366084a287bd590fb3ca3446c784f85bc83f99405307f647f958223ab964",
     "formal/research/async-job-admission-counterexamples.json": "37546208297c2d1f11fb2f2014de6c3660e5df4a57a339402830c80b511120f3",
-    "formal/research/async-job-admission-source.json": "8b39b574130d1a9261870a1f83cc71c0af5209b9af10ed081ae51f3534c6d55e",
+    "formal/research/async-job-admission-source.json": "e2b6fbff35a921eacaf12819b19d49440861354622fd8a041ae4a5eaf87e1212",
     "formal/research/async-shutdown-seal-contract.md": "bc67d02e844bf3bfeac2e6ec245fa5459ff0bb6cc0617a011d31efb039fb4fcc",
     "formal/research/async-shutdown-seal-counterexamples.json": "e061d5e9b3a88ec53059cc0a76b6b24f66f9bde1b105ee346dccad7a0bed6dff",
-    "formal/research/async-shutdown-seal-source.json": "cdc287b1f44ca5e1f4f561f374da814aa47b01b9b1465c390498619c3ba8d18d",
+    "formal/research/async-shutdown-seal-source.json": "5dcc2783b691a50291eda8876cf9343e0ed72a915687feb8b0940f096af8b425",
     "formal/research/async-stop-counterexample.json": "36919f9b814dd58ce7617bd683e86de852dfccf355c181ba12e7b0bab0ca1d6e",
     "formal/research/backtest-gate-contract.md": "c775f0b2cb1f12e4283dba625a5b13fb061de41132e5af4fe2285014baa45e26",
     "formal/research/backtest-gate-counterexamples.json": "659172cc22fc4a2120d6d3024b689e55f88a93751440cb78ffa7641a58a12f85",
-    "formal/research/backtest-gate-source.json": "69c072dc73cf434cf24fef5c46da8a9f65d3801b4cd31823ce68281d2fcb9d64",
+    "formal/research/backtest-gate-source.json": "27d60432df77fd12f3a1c29926948f3878458553389e390a342c0f13dd68a3ab",
     "formal/research/bot-worker-publication-contract.md": "af42fbb7b0edd88bda0a610d37313c43e8cad801abca2b6dedf264aa5d5e9cf4",
     "formal/research/bot-worker-publication-legacy.json": "9958775abab9f15de1b58201771232467644404839e0799ae153f1fd1e5b5f46",
     "formal/research/bot-worker-publication-source.json": "d828fa45ff5cb800a422d0798de4c3cda4e6c1a7f751ddb903385cf4c04dbc33",
     "formal/research/bounded-values-contract.md": "24b4fe4612eca150aaec5a27751cbacc413067af4e9fbb78c558e7bd06707cbb",
     "formal/research/capability-isolation-contract.md": "68fe1ddc9e5ba6278a2c8ea1c8f4ad4c0b94a72cce1471d7a4bd03165c8dab2e",
-    "formal/research/capability-source-contract.json": "34480d3ea6cf597a30e0893ca2b8d902fdf796f87cbd13050e9a1af6cb62f0c6",
+    "formal/research/capability-source-contract.json": "7cca8efb4867f76447ac2c4b8bcc4e97c21aabed104b8ac1029540319729ccc8",
     "formal/research/causal-counterexamples.json": "df8900e303541ee7f69ab402a2506a6207f7c72387cdc0f4d63c6273eb031b40",
     "formal/research/causal-footprint-contract.md": "4aa14cd83c2060e45326610dd5e30cc6920b3142cb76e55b8b57f218de32e26b",
     "formal/research/causal-ope-v8-contract.md": "29a397f2f578008495d03700d8c68c220352ddff119448409fd83a1fa56b1c03",
@@ -4514,7 +4514,7 @@
     "formal/research/drain-gates-counterexample.json": "581c38316a7812185c2c2158c2b37095f029106236a2f51eb5e73fc77e74b39b",
     "formal/research/drain-pool-contract.md": "3767e06d29e7a19b4db6439cbac68550e21d0ffa667af64330b8a523e06845b0",
     "formal/research/drain-pool-counterexamples.json": "9046e06d60ef6be96080ef0935592c8972ee1fb5bacc60ad4092e8f4a8bf3b36",
-    "formal/research/drain-pool-source.json": "0bbd498b374fc495d4163dc7d7e7b9013cebb492b04b1c13239abed65db4c3a1",
+    "formal/research/drain-pool-source.json": "c8944c8e27e8196a410f130322e8578fbdf43c2df101cabaa9666b66999f6cd6",
     "formal/research/ess-v2-contract.md": "a4f73a8e95156068f44131e63137fdd9871641599615cae5efa91e08b441e400",
     "formal/research/fixtures/admission-progress-before.hs": "25a34ade4acf336d865d103f3c2af1b652a172ceab4412e5722c607ab5e2d8b3",
     "formal/research/fixtures/admission-progress-witness.hs": "866dc747f34b80c5ba3652a66add1a0de5072973984f03b3e600ae36e063484e",
@@ -4545,7 +4545,7 @@
     "formal/research/inference-process-v2-contract.md": "bea4b290d3caa4049e54973fa7296f89f9b0714291c158ee3e751307ebc2d098",
     "formal/research/inventory-readiness-contract.md": "62ed9b43677b172db451457b49bf2be2290d4c1b9547a63ceb207e1109d04c8f",
     "formal/research/inventory-readiness-legacy.json": "e3f84c421b12641d09987702de700f06a9066047e97c146888ef5bc9640fef47",
-    "formal/research/inventory-readiness-source.json": "329cd75cca59366dabc297001296e97a09ae7d06ba003e68820654f07d70b6d1",
+    "formal/research/inventory-readiness-source.json": "88338bf03392360115a3e889636f3c03b5038993443fc8ff2614e7de8060a4e4",
     "formal/research/lifecycle-stage-contract.md": "7a52c730fd28b12134da369cfef3267cfe3cc22eeadccb1bc356009e3fa4af53",
     "formal/research/obligation-closure-audit.md": "371b4668d6c83cedbb4a3e809b692f4e2c27155c94911e1887a86563a29e217f",
     "formal/research/obligation-contracts.json": "a383a13f7b935dc24660691b625165027b9c1ee9982fd539298b178ff29b34ff",
@@ -4607,7 +4607,7 @@
     "formal/research/shield-consumer-source.json": "9193fb4db9fb2a66eccf494937207d417bbff8671614e37d47799d0f568fc931",
     "formal/research/shutdown-counterexamples.json": "f07fddafffc4b417aeac4cae566c9f52de2871a0515641b1093de12f569fd203",
     "formal/research/shutdown-deadline-contract.md": "052481312f9074fc73118ce6ea9e13b8b32ff7e4f32b1a60dfff8159d661b9fd",
-    "formal/research/shutdown-source.json": "9f405faa1d594197f87b09084075a3118e5f15eea07542d16e8337a2fdd65d17",
+    "formal/research/shutdown-source.json": "f6c77726a1d6387c4e724524ac4f64e125d68a0c48c77c0e498e404a1ab0ffbb",
     "formal/research/sizing-input-contract.md": "c06ee997a5c1b7db187bba2c5bb5ebb7eaa3b5950561f3a393ccf720b5ca004f",
     "formal/research/sizing-input-counterexamples.json": "8114f4abce525905b240b633d4fe26fff28bc549ca6a21d6c35d7fd7a8156d60",
     "formal/research/sizing-input-source.json": "f2462ceeb5280e19db80889d4e750681fd44b945e0978bbcc907bc60ac8cf954",
@@ -4636,7 +4636,7 @@
     "formal/specifications.json": "ac358bc1e0d77c31fb78a1cff1a9dae281298603e71ea8eb31447fd895046b38",
     "haskell/app/AnalyzeCloseTimingMain.hs": "0a26fb0d4f4b7ad225314f56254a3cf38588c93f057441f6c4c578deeda36c0d",
     "haskell/app/LstmBench.hs": "85e5dec7e32e2277b063dc72c091796bd9d30df1a47ba6baaf841680c61464e0",
-    "haskell/app/Main.hs": "6b3f6f862dc8c7095a9fb707ce186ed64826d88d35a9cd77e785ba13762bea3d",
+    "haskell/app/Main.hs": "ca4b07fdcfa0b3c23326c3bfab6bb52c8b47cb965b1a9258d5459ccce3524aff",
     "haskell/app/MergeTopCombosMain.hs": "5b35284f4d1e94e47857f053197b72ad84584ca4304614c2d5ac59852283910e",
     "haskell/app/OptimizeEquityMain.hs": "f9d07d54fde799c1fd594afc95f6cfe33047f6f2e7ad49d684aa70dc8563c717",
     "haskell/app/OutboxPublisherMain.hs": "3d99e4fb0e4c6d80ea957e0cceeb006c4f172f28a3fe9a062f4f2ad391a432aa",
@@ -4918,7 +4918,7 @@
     "scripts/formal/value_objective.py": "7042133263cd2869de4fbcb62f9cb7a65d4248b8efaf8ebeda5c076033d49247",
     "scripts/formal/value_objective_successor.py": "937cd069807a761c206952790fe485e14793dce01f9878aa9df7db49ff25a865",
     "scripts/formal/verify.py": "6e7438962ca699a5eea6e528aeff7a003715d5add8b9b15c9a7785855e4d83e3",
-    "scripts/formal/verify_ranked_candles.py": "b22bcea34e2065b100743edeaa15961d017609b342a0e8b39f55edb8aefd0eaa",
+    "scripts/formal/verify_ranked_candles.py": "916d27de94b78b5c2ce695c628d6faee02c9bdc4efc482b411a5e7a250dbd3eb",
     "scripts/formal/worker_registry.py": "7862dd941d26ccc42d68140b193ca3dd9a90a631c41030d69888dbb02d449179",
     "scripts/maintain-radio-stations.mjs": "91dd47014129f474af20667255f27fa93efa92eae226577294bc4c82e3856037",
     "scripts/research/causal_ope_v8.py": "7c2d1159f58b31f5aafad820be98e820c17dbb611664e9b49c826239fb58fc53",
