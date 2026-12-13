@@ -551,6 +551,7 @@ import Trader.Trading (
     BacktestCostAttribution (..),
     BacktestResult (..),
     EnsembleConfig (..),
+    ExchangeCloseBooking (..),
     ExitReason (..),
     IntrabarFill (..),
     OutcomeWeightConfig (..),
@@ -567,6 +568,7 @@ import Trader.Trading (
     emptyBacktestCostAttribution,
     entryEdge,
     entryGatesOk,
+    exchangeCloseBooking,
     exitReasonFromCode,
     feeBufferOk,
     mkEntryGateState,
@@ -628,6 +630,7 @@ main = do
     testVolConfHoldPreservesLivePosition
     testRiskHaltSurvivesRestart
     testMinExpectancyArmsAfterWarmup
+    testExchangeCloseBooksStopLoss
     testLongShortFlipCountsExitAndEntryTurnover
     testIntrabarTakeProfitUsesExitBarCost
     testIntrabarRoundTripRecordsExposure
@@ -10562,6 +10565,39 @@ testMinExpectancyArmsAfterWarmup = do
     assert
         "a minimum-expectancy limit is in force once expectancy is evaluable"
         (armedMinExpectancy (Just 0.001) (Just (-0.002)) == Just 0.001 && isNothing (armedMinExpectancy Nothing (Just 0.1)))
+
+testExchangeCloseBooksStopLoss :: IO ()
+testExchangeCloseBooksStopLoss = do
+    let near a b = abs (a - b) < 1e-9
+        book sl tp dir = exchangeCloseBooking sl tp dir 100 100 0.5 0.001 1
+        longStop = book (Just 0.02) (Just 0.04) 1 101 97 99
+        longBoth = book (Just 0.02) (Just 0.04) 1 105 97 99
+        longTarget = book (Just 0.02) (Just 0.04) 1 105 99 104.5
+        shortStop = book (Just 0.02) (Just 0.04) (-1) 103 99 101
+        noLevels = book Nothing Nothing 1 101 97 98
+        badBar = exchangeCloseBooking (Just 0.02) Nothing 1 100 100 0.5 0.001 1 (0 / 0) (0 / 0) (0 / 0)
+    assert
+        "an exchange-side stop books the stop level and one side of costs"
+        ( ecbExitReason longStop == ExitStopLoss
+            && near (ecbExitPrice longStop) 98
+            && near (ecbExitEquity longStop) (0.99 * 0.999)
+            && near (ecbFeeCost longStop) (0.99 * 0.001)
+        )
+    assert
+        "a candle that touched both levels books the stop"
+        (ecbExitReason longBoth == ExitStopLoss)
+    assert
+        "an exchange-side target books the target level"
+        (ecbExitReason longTarget == ExitTakeProfit && near (ecbExitPrice longTarget) 104)
+    assert
+        "a short stop books the level above entry as a loss"
+        (ecbExitReason shortStop == ExitStopLoss && near (ecbExitPrice shortStop) 102 && ecbExitEquity shortStop < 1)
+    assert
+        "without a configured level the candle close is booked"
+        (ecbExitReason noLevels == ExitOther "EXCHANGE_RECONCILE" && near (ecbExitPrice noLevels) 98 && near (ecbExitEquity noLevels) (0.99 * 0.999))
+    assert
+        "a non-finite candle falls back to the last marked price and still pays costs"
+        (near (ecbExitPrice badBar) 100 && near (ecbExitEquity badBar) 0.999)
 
 testSnapshotRestartRestoresMemoryWithoutExposureScenario :: IO ()
 testSnapshotRestartRestoresMemoryWithoutExposureScenario = do

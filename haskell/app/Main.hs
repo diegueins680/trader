@@ -676,6 +676,7 @@ import Trader.Trading (
     BacktestCostAttribution (..),
     BacktestResult (..),
     EnsembleConfig (..),
+    ExchangeCloseBooking (..),
     ExitReason (..),
     HaltInputs (..),
     IntrabarFill (..),
@@ -688,6 +689,7 @@ import Trader.Trading (
     armedMinExpectancy,
     defaultOutcomeWeightConfig,
     emptyBacktestCostAttribution,
+    exchangeCloseBooking,
     exitReasonCode,
     exitReasonFromCode,
     positionSizeScaleHardFailMultiplier,
@@ -15465,7 +15467,25 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                             then pure st
                             else do
                                 let setLastPos p = V.update (botPositions st) (V.singleton (n - 1, p))
-                                    closedTradeReturn ot = lastEq / max 1e-12 (botOpenEntryEquity ot) - 1
+                                    -- The exchange closed the position (normally its protective stop or
+                                    -- target). Estimate the exit from the candle that just closed and charge
+                                    -- one side of costs, so the loss reaches the equity curve and the loss limits.
+                                    booking ot =
+                                        let size = max 0 (botOpenSize ot)
+                                         in exchangeCloseBooking
+                                                (argStopLoss args)
+                                                (argTakeProfit args)
+                                                (if botOpenSide ot == SideShort then -1 else 1)
+                                                (botOpenEntryPrice ot)
+                                                lastPrice
+                                                size
+                                                (costPerSideTotal args size Nothing)
+                                                lastEq
+                                                (kHigh k)
+                                                (kLow k)
+                                                (kClose k)
+                                    eqAfterExchangeClose = maybe lastEq (ecbExitEquity . booking) (botOpenTrade st)
+                                    closedTradeReturn ot = ecbExitEquity (booking ot) / max 1e-12 (botOpenEntryEquity ot) - 1
                                     closedTrades =
                                         case botOpenTrade st of
                                             Just ot ->
@@ -15474,13 +15494,13 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                                             { trEntryIndex = botOpenEntryIndex ot
                                                             , trExitIndex = n - 1
                                                             , trEntryEquity = botOpenEntryEquity ot
-                                                            , trExitEquity = lastEq
+                                                            , trExitEquity = ecbExitEquity (booking ot)
                                                             , trReturn = closedTradeReturn ot
                                                             , trHoldingPeriods = botOpenHoldingPeriods ot
                                                             , trEntryHighVolProb = botOpenEntryHighVolProb ot
                                                             , trEntrySource = botOpenEntrySource ot
-                                                            , trExitReason = Just (ExitOther "EXCHANGE_RECONCILE")
-                                                            , trFeeCost = 0.0
+                                                            , trExitReason = Just (ecbExitReason (booking ot))
+                                                            , trFeeCost = ecbFeeCost (booking ot)
                                                             , trEntryIp = botOpenEntryIp ot
                                                             , trExitIp = botTradeOriginIp st
                                                             }
@@ -15516,6 +15536,10 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                             pure
                                                 st
                                                     { botPositions = setLastPos 0
+                                                    , botEquityCurve =
+                                                        if V.null (botEquityCurve st)
+                                                            then botEquityCurve st
+                                                            else V.update (botEquityCurve st) (V.singleton (V.length (botEquityCurve st) - 1, eqAfterExchangeClose))
                                                     , botOpenTrade = Nothing
                                                     , botTrades = closedTrades
                                                     , botCloseTimingSamples =
