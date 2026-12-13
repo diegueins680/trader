@@ -25,10 +25,11 @@ jobs:
         with:
           ghc: '9.4.8'
           cabal: '3.12.1.0'
-      - run: python3 -m pip install --require-hashes --only-binary=:all: -r scripts/formal/requirements.txt
+      - run: >-
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/formal/requirements.txt
       - name: Reproduce and record scoped certificate
         run: python3 scripts/formal/verify.py --record > verify-output.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: reproduced-receipt
