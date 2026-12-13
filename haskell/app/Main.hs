@@ -13773,17 +13773,26 @@ CSVs, decayed as the window slides; an unreadable or missing
 file counts as zero (fail open to the per-run haircut, never crash the loop).
 -}
 readOptimizerTrialCount :: Int64 -> FilePath -> IO Int
-readOptimizerTrialCount windowMs path = do
+readOptimizerTrialCount windowMs path =
+    -- Rounded up: an under-count would weaken the multiple-testing haircut.
+    ceiling . min (fromIntegral optimizerTrialCountCeiling) <$> readOptimizerTrialCountExact windowMs path
+
+-- | The decayed count as stored: fractional, so repeated small decays are not rounded away between updates.
+readOptimizerTrialCountExact :: Int64 -> FilePath -> IO Double
+readOptimizerTrialCountExact windowMs path = do
     now <- getTimestampMs
     r <- trySync (readFile path >>= \raw -> length raw `seq` pure raw) :: IO (Either SomeException String)
+    let count raw =
+            case readMaybe raw :: Maybe Double of
+                Just n | n >= 0 && not (isInfinite n) -> Just n
+                _ -> Nothing
     pure $ case r of
         Right raw ->
             case words raw of
-                [countRaw] | Just n <- readMaybe countRaw, n >= 0 -> n
+                [countRaw] | Just n <- count countRaw -> n
                 [countRaw, atRaw]
-                    | Just n <- readMaybe countRaw
-                    , Just at <- readMaybe atRaw
-                    , n >= 0 ->
+                    | Just n <- count countRaw
+                    , Just at <- readMaybe atRaw ->
                         decayedTrialCount windowMs (now - at) n
                 _ -> 0
         Left _ -> 0
@@ -13792,17 +13801,17 @@ readOptimizerTrialCount windowMs path = do
 trial scored @elapsedMs@ ago shares only @1 - elapsed / window@ of its data
 with the window searched now. A non-positive window disables the decay.
 -}
-decayedTrialCount :: Int64 -> Int64 -> Int -> Int
+decayedTrialCount :: Int64 -> Int64 -> Double -> Double
 decayedTrialCount windowMs elapsedMs n
     | windowMs <= 0 || elapsedMs <= 0 = n
     | elapsedMs >= windowMs = 0
-    | otherwise = floor (fromIntegral n * (1 - fromIntegral elapsedMs / fromIntegral windowMs :: Double))
+    | otherwise = n * (1 - fromIntegral elapsedMs / fromIntegral windowMs)
 
 bumpOptimizerTrialCount :: Int64 -> FilePath -> Int -> IO ()
 bumpOptimizerTrialCount windowMs path added = do
-    prior <- readOptimizerTrialCount windowMs path
+    prior <- readOptimizerTrialCountExact windowMs path
     now <- getTimestampMs
-    let next = min optimizerTrialCountCeiling (prior + max 0 added)
+    let next = min (fromIntegral optimizerTrialCountCeiling) (prior + fromIntegral (max 0 added)) :: Double
     _ <- trySync (writeFile path (show next ++ " " ++ show now)) :: IO (Either SomeException ())
     pure ()
 
@@ -15567,7 +15576,7 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                                 (botOpenEntryPrice ot)
                                                 lastPrice
                                                 size
-                                                (costPerSideTotal args size (volPerBarFromSignal args (botLatestSignal st)))
+                                                (costPerSideTotal argsCost size (volPerBarFromSignal args (botLatestSignal st)))
                                                 lastEq
                                                 (kOpen k)
                                                 (kHigh k)
@@ -15585,6 +15594,15 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                     -- placed, and that distance is not stored: the static level is then not
                                     -- the one on the exchange, so the candle close is booked instead.
                                     staticLevel volMult level = if volMult > 0 then Nothing else level
+                                    -- Same calibrated slippage the candle path charges on its own closes.
+                                    argsCost =
+                                        args
+                                            { argSlippage =
+                                                calibratedSlippagePerSideWithConfig
+                                                    (costCalibrationConfigFromArgs args)
+                                                    (argSlippage args)
+                                                    (botSlippageObservations st)
+                                            }
                                     closedTradeReturn ot = ecbExitEquity (booking ot) / max 1e-12 (botOpenEntryEquity ot) - 1
                                     closedTrades =
                                         case botOpenTrade st of
