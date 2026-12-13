@@ -11,7 +11,7 @@ import Control.Concurrent.Chan (Chan, dupChan, newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, swapMVar, takeMVar, tryPutMVar, tryReadMVar, withMVar)
 import Control.Concurrent.STM (atomically)
 import Control.Concurrent.STM.TBQueue (TBQueue, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
-import Control.Exception (AsyncException, IOException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, throwIO, uninterruptibleMask_)
+import Control.Exception (AsyncException, IOException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, onException, throwIO, uninterruptibleMask_)
 import Control.Monad (forM, forM_, forever, unless, void, when)
 import Crypto.Hash (Digest, hash)
 import Crypto.Hash.Algorithms (MD5, SHA256)
@@ -10799,7 +10799,9 @@ botStartWorker mOps metrics mJournal mWebhook mBotStateDir topCombosStore limits
                             settings
                             nowStart
                     initBotState (botStartupEntryGuard ctrl tenantKey sym argsFinal) (bcDrain ctrl) mBotStateDir mOps tenantKey argsFinal settings comboUuidFinal originIp (Just portfolioCapitalPreservation) (recordBotStartupOrders mOps metrics mJournal mWebhook) sym
-    r <- trySync (doStart args) :: IO (Either SomeException BotState)
+    -- 'trySync' rethrows asynchronous exceptions (a /bot/stop kills a starting
+    -- worker), so the reservation is also dropped on that path.
+    r <- (trySync (doStart args) :: IO (Either SomeException BotState)) `onException` clearStartupReservedExposure ctrl tenantKey sym
     case r of
         Left ex -> do
             clearStartupReservedExposure ctrl tenantKey sym
@@ -11655,6 +11657,8 @@ botStartupEntryGuard :: BotController -> TenantKey -> String -> Args -> StartupE
 botStartupEntryGuard ctrl tenantKey sym args =
     StartupEntryGuard $ \entrySize placeEntry ->
         withMVar (bcEntryLock ctrl) $ \_ -> do
+            -- A reservation left by an earlier cancelled start of this symbol is stale.
+            clearStartupReservedExposure ctrl tenantKey sym
             peers <- botGetStates ctrl tenantKey
             reserved <- botStartupReservedExposure ctrl tenantKey
             let grossNow = sum (map botStateOpenExposure peers) + reserved
@@ -11681,7 +11685,14 @@ botStartupEntryGuard ctrl tenantKey sym args =
 botStartupReservedExposure :: BotController -> TenantKey -> IO Double
 botStartupReservedExposure ctrl tenantKey = do
     reservations <- readIORef (bcStartupExposure ctrl)
-    pure (sum [size | (tenant, _, size) <- reservations, tenant == tenantKey])
+    mrt <- readMVar (bcRuntime ctrl)
+    -- Only a bot that is still starting holds a reservation: once published its
+    -- state carries the exposure, and a cancelled start no longer has an entry.
+    let starting sym =
+            case HM.lookup tenantKey mrt >>= HM.lookup sym of
+                Just (BotStarting _) -> True
+                _ -> False
+    pure (sum [size | (tenant, sym, size) <- reservations, tenant == tenantKey, starting sym])
 
 -- | Drop a bot's startup reservation: it is published (its state now carries the exposure) or its start failed.
 clearStartupReservedExposure :: BotController -> TenantKey -> String -> IO ()
@@ -15736,10 +15747,12 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                     , hiLeverage = 0
                     }
         -- A daily or weekly loss halt lasts for the period it tripped in.
+        -- Keyed on the candle's accounting period, the same test that resets the
+        -- loss baseline above, so the halt and its baseline roll over together.
         priorHaltExpired =
-            case (botHaltReason st, botHaltedAtMs st) of
-                (Just "MAX_DAILY_LOSS", Just haltedAt) -> haltedAt `div` dayMs /= now `div` dayMs
-                (Just "MAX_WEEKLY_LOSS", Just haltedAt) -> haltedAt `div` weekMs /= now `div` weekMs
+            case botHaltReason st of
+                Just "MAX_DAILY_LOSS" -> dayKeyNew /= botDayKey st
+                Just "MAX_WEEKLY_LOSS" -> weekKeyNew /= botWeekKey st
                 _ -> False
         priorHaltReason = if priorHaltExpired then Nothing else botHaltReason st
         priorHaltedAt = if priorHaltExpired then Nothing else botHaltedAtMs st
@@ -22036,6 +22049,16 @@ topComboLiveAdoptionEligible now adoptionEvidenceConfig combo =
         -- Not relaxable: explicit deployable overrides start through
         -- 'topCombosDeployableOverrideTargets', which does not consult this gate.
         && comboOpenThresholdWithinAdoptionCeiling (tcOpenThreshold combo)
+        -- Not relaxable: evidence from take-profit-first intrabar fills assumes the
+        -- favourable ordering whenever a bar touches both levels.
+        && topComboIntrabarFillConservative combo
+
+-- | False when the combo was backtested with take-profit-first intrabar fills.
+topComboIntrabarFillConservative :: TopCombo -> Bool
+topComboIntrabarFillConservative combo =
+    case KM.lookup "intrabarFill" (tcParams combo) >>= AT.parseMaybe parseJSON of
+        Just raw -> map (\c -> if c == '_' then '-' else toLower c) (trim raw) `notElem` ["take-profit-first", "takeprofitfirst", "tp-first"]
+        Nothing -> True
 
 topComboPortfolioCandidate :: PortfolioSelectorConfig -> TopCombo -> Maybe PortfolioCandidate
 topComboPortfolioCandidate selectorConfig combo = do
