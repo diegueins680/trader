@@ -7,7 +7,7 @@ import z3
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = {
-    "Main.hs": "7abf352f4290479a393f36c2e925dd1c5e6ccadc887383303fb87231859a918a",
+    "Main.hs": "ea39fd8c8a250eea10a87193658eb2fbaf6d59e87382e23f0cf0c301a1922dc9",
     "Trader/LiveOrderIntent.hs": "9cb19958268c700aa2cd9ed63e3dea393baceaa36c8443feb324ac492c34ba5e",
     "Trader/NeuralGovernor.hs": "64b2c745840d4439b7eb178613bcaba7bc5c329ae20c7ac50475704322341f92",
     "Trader/BinanceIntervals.hs": "82c7b0e8b1023a2655b3d40f9f43d0f6880c8b4251f989bd30c69a605b88fee8",

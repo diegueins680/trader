@@ -12132,7 +12132,8 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
         startupEntryWithheld =
             wantSwitch && not drainingAtStart && startPos0 == 0 && desiredPosSignal /= 0 && isNothing mOrder
         executedQtyRaw
-            | not wantSwitch || drainingAtStart || startupEntryWithheld = 0
+            | startupEntryWithheld = 0
+            | not wantSwitch || drainingAtStart = 0
             | not tradeEnabled = primaryIntent
             | alreadyMsg = primaryIntent
             | otherwise =
