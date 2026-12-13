@@ -15987,7 +15987,11 @@ botApplyKline acquireEntryLock mOps metrics mJournal mWebhook topCombosCtx ctrl 
                 Just <$> fineTuneBotLstmWithClosedTrades args settings lookback (botTrades st) (normState, obsAll', lstmModel0)
 
     acquireEntryLock
-    allStates <- botGetStates ctrl (botTenantKey st)
+    publishedStates <- botGetStates ctrl (botTenantKey st)
+    -- This bot's own entry is taken from the state reconciled above, not the
+    -- published one, so the exposure it subtracts below is the exposure the
+    -- snapshot contains.
+    let allStates = [if botSymbol s == botSymbol st then st else s | s <- publishedStates]
     startupReservations <- botStartupReservations ctrl (botTenantKey st)
     comboFreshForLive <- botCurrentComboFreshForLive (tcbcOps topCombosCtx) (tcbcStore topCombosCtx) now st
 
