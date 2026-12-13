@@ -15434,7 +15434,7 @@ market. Runs only for live Binance futures bots on a freshly closed bar (so
 historical catch-up replays don't apply today's exchange state to old bars);
 any API failure keeps local state untouched.
 -}
-reconcileBotPositionWithExchange :: Maybe OpsStore -> Maybe Journal -> Int64 -> BotState -> Kline -> IO BotState
+reconcileBotPositionWithExchange :: Maybe OpsStore -> Maybe Journal -> Int64 -> BotState -> Kline -> IO (BotState, Maybe Double)
 reconcileBotPositionWithExchange mOps mJournal now st k = do
     let args = botArgs st
         settings = botSettings st
@@ -15454,17 +15454,17 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                 && argPlatform args == PlatformBinance
                 && argBinanceMarket args == MarketFutures
     if not liveFutures || not barFresh || n <= 0
-        then pure st
+        then pure (st, Nothing)
         else do
             r <- trySync (fetchFuturesPositionSummary (botEnv st) sym) :: IO (Either SomeException FuturesPositionSummary)
             case r of
-                Left _ -> pure st
+                Left _ -> pure (st, Nothing)
                 Right summary
-                    | fpsHasLong summary && fpsHasShort summary -> pure st
+                    | fpsHasLong summary && fpsHasShort summary -> pure (st, Nothing)
                     | otherwise -> do
                         let exchSign = accountPosSign (fpsNetAmt summary)
                         if exchSign == localPos
-                            then pure st
+                            then pure (st, Nothing)
                             else do
                                 let setLastPos p = V.update (botPositions st) (V.singleton (n - 1, p))
                                     -- The exchange closed the position (normally its protective stop or
@@ -15473,8 +15473,8 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                     booking ot =
                                         let size = max 0 (botOpenSize ot)
                                          in exchangeCloseBooking
-                                                (argStopLoss args)
-                                                (argTakeProfit args)
+                                                (staticLevel (argStopLossVolMult args) (argStopLoss args))
+                                                (staticLevel (argTakeProfitVolMult args) (argTakeProfit args))
                                                 (if botOpenSide ot == SideShort then -1 else 1)
                                                 (botOpenEntryPrice ot)
                                                 lastPrice
@@ -15484,7 +15484,18 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                                 (kHigh k)
                                                 (kLow k)
                                                 (kClose k)
-                                    eqAfterExchangeClose = maybe lastEq (ecbExitEquity . booking) (botOpenTrade st)
+                                    -- Returned to the candle handler, which applies it to the candle
+                                    -- being processed. The stored equity point stays as it was, so a
+                                    -- close on the first candle of a day or week still counts against
+                                    -- that period's loss limit.
+                                    exchangeCloseEq =
+                                        if localPos /= 0
+                                            then ecbExitEquity . booking <$> botOpenTrade st
+                                            else Nothing
+                                    -- A configured volatility multiple takes precedence when protection is
+                                    -- placed, and that distance is not stored: the static level is then not
+                                    -- the one on the exchange, so the candle close is booked instead.
+                                    staticLevel volMult level = if volMult > 0 then Nothing else level
                                     closedTradeReturn ot = ecbExitEquity (booking ot) / max 1e-12 (botOpenEntryEquity ot) - 1
                                     closedTrades =
                                         case botOpenTrade st of
@@ -15536,10 +15547,6 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                             pure
                                                 st
                                                     { botPositions = setLastPos 0
-                                                    , botEquityCurve =
-                                                        if V.null (botEquityCurve st)
-                                                            then botEquityCurve st
-                                                            else V.update (botEquityCurve st) (V.singleton (V.length (botEquityCurve st) - 1, eqAfterExchangeClose))
                                                     , botOpenTrade = Nothing
                                                     , botTrades = closedTrades
                                                     , botCloseTimingSamples =
@@ -15556,7 +15563,7 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                                 adopted =
                                                     BotOpenTrade
                                                         { botOpenEntryIndex = n - 1
-                                                        , botOpenEntryEquity = lastEq
+                                                        , botOpenEntryEquity = fromMaybe lastEq exchangeCloseEq
                                                         , botOpenEntryIp = botTradeOriginIp stAfterClose
                                                         , botOpenEntryExecutorIp = mOps >>= osServerEgressIp
                                                         , botOpenEntryServerId = mOps >>= siServerId . osServerIdentity
@@ -15593,7 +15600,7 @@ reconcileBotPositionWithExchange mOps mJournal now st k = do
                                         , "exchangePosition" .= exchSign
                                         ]
                                     )
-                                pure stFinal
+                                pure (stFinal, exchangeCloseEq)
 
 {- | Bookkeeping that follows an order the venue may already have accepted
 (journal, trade log, origin row, webhook, metrics). A failure here must not
@@ -15625,7 +15632,7 @@ botApplyKlineSafe mOps metrics mJournal mWebhook topCombosCtx ctrl st k = do
 botApplyKline :: Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
 botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
     now <- getTimestampMs
-    st <- reconcileBotPositionWithExchange mOps mJournal now st0 k
+    (st, exchangeCloseEq) <- reconcileBotPositionWithExchange mOps mJournal now st0 k
     -- Realized fills recalibrate the slippage assumption for this bar, so the
     -- entry fee-buffer gates and per-order cost accounting price trades at
     -- what execution actually costs instead of the static --slippage guess.
@@ -15678,15 +15685,18 @@ botApplyKline mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
                 else case side of
                     SideLong -> px / basePx
                     SideShort -> 2 - px / basePx
+        -- An exchange-side close found by reconciliation lands on this candle:
+        -- period starts below keep using prevEq, so the loss counts in this period.
+        markBaseEq = fromMaybe prevEq exchangeCloseEq
         eqAfterReturn =
             case prevPos of
                 1
                     | prevPrice > 0 ->
-                        prevEq * (1 + prevSize * (markToMarket SideLong prevPrice priceNew - 1))
+                        markBaseEq * (1 + prevSize * (markToMarket SideLong prevPrice priceNew - 1))
                 (-1)
                     | prevPrice > 0 ->
-                        prevEq * (1 + prevSize * (markToMarket SideShort prevPrice priceNew - 1))
-                _ -> prevEq
+                        markBaseEq * (1 + prevSize * (markToMarket SideShort prevPrice priceNew - 1))
+                _ -> markBaseEq
         openTrade1 =
             case botOpenTrade st of
                 Nothing -> Nothing
