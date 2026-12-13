@@ -12125,8 +12125,8 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
                 if argPositioning args == LongShort && desiredPosSignal == 0 && startPos0 /= 0
                     then Just <$> placeBotCloseIfEnabled drain args settings latestOrder env sym
                     else
-                        if isJust restoredRiskHalt
-                            then -- Still halted from the previous session: no entry and no reversal (a reversal opens new exposure).
+                        if isJust restoredRiskHalt && desiredPosSignal /= 0
+                            then -- Still halted from the previous session: no entry and no reversal (a reversal opens new exposure). A flattening close stays allowed in either positioning mode.
                                 pure Nothing
                             else
                                 if startPos0 == 0 && desiredPosSignal /= 0
