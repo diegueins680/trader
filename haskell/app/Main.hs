@@ -17352,6 +17352,10 @@ botApplyKline acquireEntryLock publishReconciled mOps metrics mJournal mWebhook 
                 , "openTime" .= openTimeNew
                 , "price" .= priceNew
                 , "position" .= posFinal
+                , -- Why the bar ended as it did, so a later audit can name the gate that held an entry.
+                  "action" .= lsAction (botLatestSignal stOut)
+                , "outcome" .= bdtOutcome (botDecisionTrace stOut)
+                , "reason" .= bdtReason (botDecisionTrace stOut)
                 ]
             )
         )
