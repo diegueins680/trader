@@ -17352,6 +17352,10 @@ botApplyKline acquireEntryLock publishReconciled mOps metrics mJournal mWebhook 
                 , "openTime" .= openTimeNew
                 , "price" .= priceNew
                 , "position" .= posFinal
+                , -- This bar's own decision (before any post-operation re-tuning), so a later audit can name the gate that held an entry.
+                  "action" .= lsAction latestFinal
+                , "outcome" .= bdtOutcome decisionTrace1
+                , "reason" .= bdtReason decisionTrace1
                 ]
             )
         )

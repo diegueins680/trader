@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Trading/Live: each persisted `bot.bar` operation now also records the bar's signal `action`, decision `outcome` and `reason`, so the Hetzner audit replay can name the live gate that held an entry the replay took.
+
 - Ops/Hetzner audit: the trading-box inspection now replays every pinned combo over the last 30 days with the server's own binary (live adoption path, closed public klines, no credentials in the child process) and compares it bar by bar with the positions the live bots recorded. The report lists bars compared and agreeing, entries on each side, the live bot's halt/error status after each differing bar and its order outcomes; a failed replay fails the audit.
 
 - Deploy/Hetzner: add DOT as a tenth pinned live worker on the trading profile (bot caps 9 to 10, UUID retained on every role); the 16.66% adoption cap and 100% fleet gross ceiling are unchanged.
