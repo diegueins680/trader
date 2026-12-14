@@ -207,13 +207,25 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
         const differing = compared.filter(([openTime, dir]) => liveByBar.get(openTime) !== dir);
         const orders = (await request(`/ops?kind=bot.order&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=500`)).ops ?? [];
+        // What the live bot reported right after each differing bar closed (halt, error),
+        // and the outcome of its order attempts: outcome fields only.
+        const differingBars = [];
+        for (const [openTime, dir] of differing.slice(-12)) {
+          const after = ((await request(`/ops?kind=bot.status&symbol=${encodeURIComponent(symbol)}&fromMs=${openTime + step}&toMs=${openTime + 2 * step}&limit=5000`)).ops ?? []).sort((a, b) => a.atMs - b.atMs)[0]?.result;
+          differingBars.push({ openTime: iso(openTime), replay: dir, live: liveByBar.get(openTime), liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
+        }
+        const liveOrders = orders.slice().sort((a, b) => a.atMs - b.atMs).slice(-12).map(op => {
+          const order = op.result?.event?.order ?? {};
+          const risk = order.marketRisk;
+          return { at: iso(op.atMs), opSide: op.result?.event?.opSide ?? null, sent: order.sent, side: order.side, status: order.status, reduceOnly: order.reduceOnly, filled: (order.executedQty ?? 0) > 0, message: safeText(order.message).slice(0, 200), marketRisk: risk ? { allowed: risk.allowed, reasons: (risk.reasons ?? []).slice(0, 6).map(safeText) } : null };
+        });
         Object.assign(row, {
           historyBars: closed.length,
           replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntries: entries(replay).slice(-12),
           liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntries: entries(live).slice(-12),
           liveOrderEvents: orders.length,
           comparedBars: compared.length, agreeingBars: compared.length - differing.length,
-          differingBars: differing.slice(-12).map(([openTime, dir]) => ({ openTime: iso(openTime), replay: dir, live: liveByBar.get(openTime) })),
+          differingBarCount: differing.length, differingBars, liveOrders,
           replayLatestAction: safeText(backtest.latestSignal?.action ?? "").slice(0, 60) || null,
         });
       } catch (error) { row.error = safeError(error); }
