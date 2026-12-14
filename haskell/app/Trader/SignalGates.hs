@@ -55,6 +55,7 @@ module Trader.SignalGates (
     signalRegimeEdgeOk,
     signalRunPostDirectionGates,
     entrySizeForFloor,
+    confidenceEntryScale,
 ) where
 
 import qualified Data.Aeson as Aeson
@@ -709,14 +710,36 @@ starts from a smaller method-specific base (@baseSize@) that only shrinks the
 order. For those methods (@unitBase@) the floor is compared with the size the
 engine would have had, so the live bot takes the entries the combo was scored
 on. Other methods, and a base that is not a positive fraction, compare the
-scaled size itself. The result is clamped to @[0, maxSize]@ like the order size.
+scaled size itself. For a unit-base method the engine's confidence entry scale
+(@entryScale@, see 'confidenceEntryScale') is applied as the engine applies it.
+The result is clamped to @[0, maxSize]@ like the order size.
 -}
-entrySizeForFloor :: Bool -> Double -> Double -> Double -> Double
-entrySizeForFloor unitBase maxSize baseSize scaledSize
-    | unitBase && finiteDouble baseSize && baseSize > 0 && baseSize < 1 = capped (scaledSize / baseSize)
+entrySizeForFloor :: Bool -> Double -> Double -> Double -> Double -> Double
+entrySizeForFloor unitBase maxSize baseSize entryScale scaledSize
+    | unitBase && finiteDouble baseSize && baseSize > 0 && baseSize < 1 = capped (scaledSize / baseSize * scale)
+    | unitBase = capped (scaledSize * scale)
     | otherwise = capped scaledSize
   where
     capped size = min maxSize (max 0 size)
+    scale = if finiteDouble entryScale then clamp01 entryScale else 0
+
+{- | The backtest engine's confidence scale for a new entry: 0 at or below the
+soft threshold, 1 at or above the hard threshold, linear between them. A hard
+threshold of zero or a missing score leaves the entry unscaled, as in the engine.
+-}
+confidenceEntryScale :: Double -> Double -> Maybe Double -> Double
+confidenceEntryScale soft0 hard0 mScore =
+    let hard = clamp01 hard0
+        soft = min (clamp01 soft0) hard
+        denom = max 1e-12 (hard - soft)
+     in if hard <= 0
+            then 1
+            else case mScore of
+                Nothing -> 1
+                Just score
+                    | score <= soft -> 0
+                    | score >= hard -> 1
+                    | otherwise -> clamp01 ((score - soft) / denom)
 
 signalRegimeEdgeOk :: Bool -> Double -> Maybe Double -> (Bool, Maybe String)
 signalRegimeEdgeOk enabled minEdge edgeForMethod

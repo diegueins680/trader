@@ -575,6 +575,7 @@ import Trader.SignalGates (
     DirectionalitySnapshot (..),
     SignalGateConfig (..),
     SignalThresholdBoundary (..),
+    confidenceEntryScale,
     dynamicRangePct,
     entrySizeForFloor,
     mkSignalThresholdBoundary,
@@ -37372,8 +37373,19 @@ computeLatestSignal args lookback featureInputs mLstmCtx mKalmanCtx mMarketModel
             -- that size with the floor. The candidate's own confidence and size multiplier only
             -- shrink the live order; holding them against the floor vetoed entries the backtest
             -- took when the combo was scored.
+            -- The engine also scales a new entry by the confidence of the prediction's edge
+            -- (between the soft and hard thresholds) before the floor, unless the
+            -- volatility-confidence gate is on.
+            engineEntryScale =
+                if confidenceSizingEnabled
+                    then
+                        confidenceEntryScale
+                            (argLstmConfidenceSoft args)
+                            (argLstmConfidenceHard args)
+                            (taNext >>= lstmConfidenceScoreFromPred openThrBase currentPrice)
+                    else 1
             sizeForFloor =
-                entrySizeForFloor (methodIsTechnicalAnalysis method) maxPositionSize baseSize sizeAfterOverlaysChecked
+                entrySizeForFloor (methodIsTechnicalAnalysis method) maxPositionSize baseSize engineEntryScale sizeAfterOverlaysChecked
             sizeFinal0 =
                 if (confidenceSizingEnabled || volConfGateEnabled) && sizeForFloor < argMinPositionSize args
                     then 0

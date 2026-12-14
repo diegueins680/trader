@@ -275,7 +275,9 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
               bar.alsoWithoutFundingOi = await whatIf({ fundingOiAware: false });
               bar.alsoWithoutRegimeSizing = await whatIf({ regimeTrendSizeMult: 1, regimeMrSizeMult: 1, regimeHighVolSizeMult: 1 });
               const index = backtest.openTimes.findIndex(openTime => iso(openTime) === bar.openTime);
-              bar.replaySize = index >= 0 && typeof backtest.positions[index] === "number" ? number(Math.abs(backtest.positions[index])) : null;
+              // The position left after the following bar: null when the trade was closed inside
+              // that bar, and lower than the entry size after a partial exit.
+              bar.replaySizeAfterBar = index >= 0 && Math.abs(backtest.positions[index]) > 0 ? number(Math.abs(backtest.positions[index])) : null;
             }
           } catch (error) { bar.signalAtBar = { error: safeError(error) }; }
         }
