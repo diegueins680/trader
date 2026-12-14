@@ -223,12 +223,15 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const same = (replayDir, liveDir) => replayDir === liveDir || (replayDir === UNKNOWN_SIDE && liveDir !== 0);
         const ops = await opsInWindow("bot.bar", symbol, Math.max(step * 2000, 86400000));
         const liveByBar = new Map();
+        const liveReasonByBar = new Map();
         let otherCombo = 0;
         for (const op of ops.slice().sort((a, b) => a.atMs - b.atMs)) {
           const bar = op.result ?? {};
           if (typeof bar.openTime !== "number") continue;
           if (op.comboUuid !== uuid || bar.interval !== combo.params.interval) { otherCombo += 1; continue; }
           liveByBar.set(bar.openTime, direction(bar.position));
+          // Present on bars recorded by builds that store the decision with the bar.
+          if (bar.reason != null || bar.action != null) liveReasonByBar.set(bar.openTime, { action: safeText(bar.action ?? "").slice(0, 60) || null, outcome: safeText(bar.outcome ?? "").slice(0, 30) || null, reason: bar.reason == null ? null : safeText(bar.reason).slice(0, 80) });
         }
         const live = [...liveByBar.entries()].sort((a, b) => a[0] - b[0]);
         const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
@@ -239,7 +242,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const differingBars = [];
         for (const [openTime, dir] of differing.slice(-12)) {
           const after = ((await request(`/ops?kind=bot.status&symbol=${encodeURIComponent(symbol)}&fromMs=${openTime + step}&toMs=${openTime + 2 * step}&limit=5000`)).ops ?? []).sort((a, b) => a.atMs - b.atMs)[0]?.result;
-          differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
+          differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveDecision: liveReasonByBar.get(openTime) ?? null, liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
         }
         const liveOrders = orders.slice().sort((a, b) => a.atMs - b.atMs).slice(-12).map(op => {
           const order = op.result?.event?.order ?? {};
