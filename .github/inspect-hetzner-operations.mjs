@@ -148,7 +148,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
   const direction = value => Math.sign(Number(value) || 0);
   const iso = ms => new Date(ms).toISOString().slice(0, 16) + "Z";
   // Bars where a series goes from flat to a position, or flips side.
-  const entries = series => series.filter(([, dir], i) => dir !== 0 && (i === 0 ? false : series[i - 1][1] !== dir)).map(([openTime, dir]) => ({ openTime: iso(openTime), direction: dir }));
+  const entries = series => series.filter(([, dir], i) => dir !== 0 && (i === 0 ? false : series[i - 1][1] !== dir)).map(([openTime, dir]) => ({ openTime: iso(openTime), direction: dir === 2 ? null : dir }));
   const scratch = await mkdtemp(path.join(tmpdir(), "audit-replay-"));
   const rows = [];
   try {
@@ -188,12 +188,27 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const stdout = await run([
           "+RTS", "-N2", "-M2g", "-RTS", "--data", data, "--price-column", "close", "--high-column", "high", "--low-column", "low",
           ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(closed.length),
-          "--backtest-ratio", String(Math.min(0.5, wanted / bars)),
+          "--backtest-ratio", String(Math.min(0.9, wanted / closed.length)),
           "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags, "--json",
         ], scratch);
         const backtest = JSON.parse(stdout).backtest;
-        // positions[i] is the position decided at the close of the bar opened at openTimes[i].
-        const replay = backtest.positions.map((position, i) => [backtest.openTimes[i], direction(position)]).filter(([openTime]) => openTime >= fromMs);
+        // Decision state per bar: a trade is held from the bar whose close opened it
+        // (entryIndex) up to the bar before its exit. positions[i] is the position left
+        // after the following bar, so an intrabar stop or target there would hide the
+        // decision; it supplies the side and any position not closed by a trade. A trade
+        // stopped out in its first bar has no recorded side (UNKNOWN_SIDE).
+        const UNKNOWN_SIDE = 2;
+        const state = backtest.positions.map(direction);
+        for (const trade of backtest.trades ?? []) {
+          const first = trade.entryIndex, last = Math.max(first, trade.exitIndex - 1);
+          if (!(first >= 0 && last < state.length)) continue;
+          const side = state.slice(first, last + 1).find(dir => dir !== 0) ?? UNKNOWN_SIDE;
+          for (let i = first; i <= last; i += 1) if (state[i] === 0) state[i] = side;
+        }
+        const covered = backtest.openTimes[0];
+        if (!(covered <= fromMs + 2 * step)) throw Error(`replay covers only ${((Date.now() - covered) / 86400000).toFixed(1)} of 30 days`);
+        const replay = state.map((dir, i) => [backtest.openTimes[i], dir]).filter(([openTime]) => openTime >= fromMs);
+        const same = (replayDir, liveDir) => replayDir === liveDir || (replayDir === UNKNOWN_SIDE && liveDir !== 0);
         const ops = (await request(`/ops?kind=bot.bar&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=5000`)).ops ?? [];
         const liveByBar = new Map();
         let otherCombo = 0;
@@ -205,14 +220,14 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         }
         const live = [...liveByBar.entries()].sort((a, b) => a[0] - b[0]);
         const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
-        const differing = compared.filter(([openTime, dir]) => liveByBar.get(openTime) !== dir);
+        const differing = compared.filter(([openTime, dir]) => !same(dir, liveByBar.get(openTime)));
         const orders = (await request(`/ops?kind=bot.order&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=500`)).ops ?? [];
         // What the live bot reported right after each differing bar closed (halt, error),
         // and the outcome of its order attempts: outcome fields only.
         const differingBars = [];
         for (const [openTime, dir] of differing.slice(-12)) {
           const after = ((await request(`/ops?kind=bot.status&symbol=${encodeURIComponent(symbol)}&fromMs=${openTime + step}&toMs=${openTime + 2 * step}&limit=5000`)).ops ?? []).sort((a, b) => a.atMs - b.atMs)[0]?.result;
-          differingBars.push({ openTime: iso(openTime), replay: dir, live: liveByBar.get(openTime), liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
+          differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
         }
         const liveOrders = orders.slice().sort((a, b) => a.atMs - b.atMs).slice(-12).map(op => {
           const order = op.result?.event?.order ?? {};
@@ -220,7 +235,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
           return { at: iso(op.atMs), opSide: op.result?.event?.opSide ?? null, sent: order.sent, side: order.side, status: order.status, reduceOnly: order.reduceOnly, filled: (order.executedQty ?? 0) > 0, message: safeText(order.message).slice(0, 200), marketRisk: risk ? { allowed: risk.allowed, reasons: (risk.reasons ?? []).slice(0, 6).map(safeText) } : null };
         });
         Object.assign(row, {
-          historyBars: closed.length,
+          historyBars: closed.length, replayFrom: iso(covered),
           replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntries: entries(replay).slice(-12),
           liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntries: entries(live).slice(-12),
           liveOrderEvents: orders.length,
