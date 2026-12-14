@@ -201,7 +201,10 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
           "+RTS", "-N2", "-M2g", "-RTS", "--data", data, "--price-column", "close", "--high-column", "high", "--low-column", "low",
           ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(closed.length),
           "--backtest-ratio", String(Math.min(0.9, wanted / closed.length)),
-          "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags, "--json",
+          "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags,
+          // Live bots take this setting from the environment; the CLI needs the flag and the symbol to map.
+          ...(/^(true|1|yes|on)$/i.test(env.TRADER_CROSS_EXCHANGE_COINBASE ?? "") ? ["--cross-exchange-coinbase", "--cross-exchange-symbol", symbol] : []),
+          "--json",
         ], scratch);
         const backtest = JSON.parse(stdout).backtest;
         // Decision state per bar: a trade is held from the bar whose close opened it
