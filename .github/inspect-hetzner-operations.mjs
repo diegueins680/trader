@@ -248,8 +248,8 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         });
         Object.assign(row, {
           historyBars: closed.length, replayFrom: iso(covered),
-          replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntries: entries(replay).slice(-12),
-          liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntries: entries(live).slice(-12),
+          replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntryCount: entries(replay).length, replayEntries: entries(replay).slice(-12),
+          liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntryCount: entries(live).length, liveEntries: entries(live).slice(-12),
           liveOrderEvents: orders.length,
           comparedBars: compared.length, agreeingBars: compared.length - differing.length,
           differingBarCount: differing.length, differingBars, liveOrders,
@@ -262,7 +262,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
   const sum = key => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
   return {
     windowDays: 30, fromMs,
-    totals: { pins: rows.length, failed: rows.filter(row => row.error).length, replayBars: sum("replayBars"), comparedBars: sum("comparedBars"), agreeingBars: sum("agreeingBars"), replayEntries: rows.reduce((total, row) => total + (row.replayEntries?.length ?? 0), 0), liveEntries: rows.reduce((total, row) => total + (row.liveEntries?.length ?? 0), 0), liveOrderEvents: sum("liveOrderEvents") },
+    totals: { pins: rows.length, failed: rows.filter(row => row.error).length, replayBars: sum("replayBars"), comparedBars: sum("comparedBars"), agreeingBars: sum("agreeingBars"), replayEntries: sum("replayEntryCount"), liveEntries: sum("liveEntryCount"), liveOrderEvents: sum("liveOrderEvents") },
     pins: rows,
   };
 });
