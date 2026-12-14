@@ -251,7 +251,9 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         // For the newest differing bars that carry the live decision, the latest-signal
         // decision (the function the live bot calls) on the same history ending at that
         // bar. It separates a backtest/signal disagreement from a live-only input or gate.
-        const withDecision = differingBars.slice(-3);
+        const replayEntryTimes = new Set(entries(replay).map(entry => entry.openTime));
+        const entryDiffering = differing.filter(([openTime]) => replayEntryTimes.has(iso(openTime))).slice(-5).map(([openTime, dir]) => differingBars.find(bar => bar.openTime === iso(openTime)) ?? (differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveDecision: liveReasonByBar.get(openTime) ?? null, liveStatus: null }), differingBars[differingBars.length - 1]));
+        const withDecision = entryDiffering;
         for (const bar of withDecision) {
           const upTo = closed.filter(kline => iso(kline[0]) <= bar.openTime);
           try {
