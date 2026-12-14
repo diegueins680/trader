@@ -144,7 +144,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
     ...(/^(true|1)$/i.test(env.TRADER_BOT_START_ADOPTION_RELAX_GATES ?? "") ? ["--adoption-relax-gates"] : []),
     ...(env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT ? ["--adoption-relax-target-count", env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT] : []),
   ];
-  const run = (args, cwd) => new Promise((resolve, reject) => execFile("trader-hs", args, { cwd, env: childEnv, timeout: 150000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => error ? reject(Error(`replay exited ${error.code ?? error.signal}: ${safeText(String(stderr).trim().split("\n").at(-1))}`)) : resolve(stdout)));
+  const run = (args, cwd) => new Promise((resolve, reject) => execFile("trader-hs", args, { cwd, env: childEnv, timeout: 150000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => error ? reject(Error(`replay exited ${error.code ?? error.signal}: ${safeText(String(stderr).trim().split("\n").slice(-4).join(" | "))}`)) : resolve(stdout)));
   const direction = value => Math.sign(Number(value) || 0);
   const iso = ms => new Date(ms).toISOString().slice(0, 16) + "Z";
   // Bars where a series goes from flat to a position, or flips side.
