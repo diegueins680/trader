@@ -576,6 +576,7 @@ import Trader.SignalGates (
     SignalGateConfig (..),
     SignalThresholdBoundary (..),
     dynamicRangePct,
+    entrySizeForFloor,
     mkSignalThresholdBoundary,
     normalizeSignalThreshold,
     predictorDegenerateWithConfig,
@@ -37095,8 +37096,14 @@ computeLatestSignal args lookback featureInputs mLstmCtx mKalmanCtx mMarketModel
                     MethodSmaCrossRegime -> taConfidence
                     _ -> mConfidence
 
+            -- The backtest engine reads the edge-based confidence of a technical-analysis
+            -- prediction in this gate (the candidate's own confidence never reaches it), so the
+            -- live gate reads the same quantity.
             volConfConfidence =
-                methodConfidence
+                ( if methodIsTechnicalAnalysis method
+                    then taNext >>= lstmConfidenceScoreFromPred openThrBase currentPrice
+                    else methodConfidence
+                )
                     <|> (mLstmNext >>= lstmConfidenceScoreFromPred openThrBase currentPrice)
 
             metaBandAgree dir =
@@ -37361,8 +37368,14 @@ computeLatestSignal args lookback featureInputs mLstmCtx mKalmanCtx mMarketModel
                     then error ("POSITION_SIZE_SCALE_EXCEEDED: sizeAfterOverlays=" ++ show sizeAfterOverlays ++ " baseSize=" ++ show baseSize)
                     else sizeAfterOverlays
             sizeCapped = min maxPositionSize (max 0 sizeAfterOverlaysChecked)
+            -- The backtest engine sizes a technical-analysis entry from a unit base and compares
+            -- that size with the floor. The candidate's own confidence and size multiplier only
+            -- shrink the live order; holding them against the floor vetoed entries the backtest
+            -- took when the combo was scored.
+            sizeForFloor =
+                entrySizeForFloor (methodIsTechnicalAnalysis method) maxPositionSize baseSize sizeAfterOverlaysChecked
             sizeFinal0 =
-                if (confidenceSizingEnabled || volConfGateEnabled) && sizeCapped < argMinPositionSize args
+                if (confidenceSizingEnabled || volConfGateEnabled) && sizeForFloor < argMinPositionSize args
                     then 0
                     else sizeCapped
 

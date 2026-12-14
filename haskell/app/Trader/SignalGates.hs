@@ -54,6 +54,7 @@ module Trader.SignalGates (
     signalPredictionSanityOk,
     signalRegimeEdgeOk,
     signalRunPostDirectionGates,
+    entrySizeForFloor,
 ) where
 
 import qualified Data.Aeson as Aeson
@@ -700,6 +701,22 @@ signalMtfConsensusCheck enabled mtfDirs mtfMinAgree
          in if consensusOk
                 then (True, Nothing)
                 else (False, Just "MTF_CONSENSUS")
+
+{- | The entry size that is compared with a combo's minimum position size.
+
+The backtest engine sizes some methods from a unit base, while the live signal
+starts from a smaller method-specific base (@baseSize@) that only shrinks the
+order. For those methods (@unitBase@) the floor is compared with the size the
+engine would have had, so the live bot takes the entries the combo was scored
+on. Other methods, and a base that is not a positive fraction, compare the
+scaled size itself. The result is clamped to @[0, maxSize]@ like the order size.
+-}
+entrySizeForFloor :: Bool -> Double -> Double -> Double -> Double
+entrySizeForFloor unitBase maxSize baseSize scaledSize
+    | unitBase && finiteDouble baseSize && baseSize > 0 && baseSize < 1 = capped (scaledSize / baseSize)
+    | otherwise = capped scaledSize
+  where
+    capped size = min maxSize (max 0 size)
 
 signalRegimeEdgeOk :: Bool -> Double -> Maybe Double -> (Bool, Maybe String)
 signalRegimeEdgeOk enabled minEdge edgeForMethod
