@@ -1,8 +1,13 @@
 // Run inside the API container. Credentials stay in that container; output is a
 // bounded operational report. The only POST calls Binance's test-order probe.
 // Order journal rows report outcome fields only (no ids, sizes or payloads).
+// On the trading role it also replays each pinned combo with the server's own
+// binary (read-only CLI backtest on public klines, credentials removed from its
+// environment) and compares it with the positions the live bots recorded.
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { open, readFile, readdir, stat } from "node:fs/promises";
+import { mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 const env = process.env;
@@ -80,9 +85,11 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("binanceTest", async () 
   const probe = await request("/binance/keys", { platform: "binance", market: "futures", binanceSymbol: "BNBUSDT", orderQuote: 10 });
   return { market: probe.market, testnet: probe.testnet, signed: probe.signed, tradeTest: probe.tradeTest };
 });
+let boardCombos = [];
 await attempt("leaderboard", async () => {
   const board = await request("/optimizer/combos");
   const combos = board.combos ?? [];
+  boardCombos = combos;
   const symbols = (env.TRADER_BOT_SYMBOLS ?? "").split(",");
   const pins = (env.TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS ?? "").split(",");
   const missing = ["AAVEUSDT", "ATOMUSDT", "DOGEUSDT", "ETHUSDT", "FILUSDT", "LINKUSDT", "SOLUSDT"];
@@ -117,6 +124,152 @@ await attempt("leaderboard", async () => {
       })),
     })),
     replacements: missing.map(symbol => ({ symbol, strict: combos.filter(combo => (combo.params?.binanceSymbol ?? combo.params?.symbol) === symbol && combo.processing?.tier === "deployable" && !combo.processing?.relaxed).slice(0, 5).map(row) })),
+  };
+});
+// Replay: run every pinned combo through the live adoption path over the last 30
+// days and compare, bar by bar, with the position the live bot recorded ("bot.bar"
+// operations). Output is limited to counts, directions and bar times.
+if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
+  const windowMs = 30 * 86400000;
+  const fromMs = Date.now() - windowMs;
+  const pins = (env.TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS ?? "").split(",").filter(Boolean);
+  const intervalMs = text => {
+    const match = /^(\d+)([mhdw])$/.exec(text ?? "");
+    return match ? Number(match[1]) * { m: 60000, h: 3600000, d: 86400000, w: 604800000 }[match[2]] : null;
+  };
+  // The child gets no credentials, database, state, journal or bucket settings, and runs in a scratch directory.
+  const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/secret|token|password|key|credential|db_url|database|journal|state|s3_|aws|ops_|webhook|trade_log/i.test(key)));
+  const adoptionFlags = [
+    ...(env.TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP ? ["--adoption-max-position-size-cap", env.TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP] : []),
+    ...(/^(true|1)$/i.test(env.TRADER_BOT_START_ADOPTION_RELAX_GATES ?? "") ? ["--adoption-relax-gates"] : []),
+    ...(env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT ? ["--adoption-relax-target-count", env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT] : []),
+  ];
+  const run = (args, cwd) => new Promise((resolve, reject) => execFile("trader-hs", args, { cwd, env: childEnv, timeout: 150000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => error ? reject(Error(`replay exited ${error.code ?? error.signal}: ${safeText(String(stderr).trim().split("\n").slice(-4).join(" | "))}`)) : resolve(stdout)));
+  // One request returns at most 5000 operations (the newest), so the window is read in
+  // time slices that each hold fewer; a full slice means records were dropped.
+  const opsInWindow = async (kind, symbol, sliceMs) => {
+    const all = [];
+    const until = Date.now();
+    for (let from = fromMs; from < until; from += sliceMs) {
+      const page = (await request(`/ops?kind=${kind}&symbol=${encodeURIComponent(symbol)}&fromMs=${from}&toMs=${Math.min(until, from + sliceMs) - 1}&limit=5000`)).ops ?? [];
+      if (page.length >= 5000) throw Error(`more than 5000 ${kind} operations in one slice`);
+      all.push(...page);
+    }
+    return all;
+  };
+  const direction = value => Math.sign(Number(value) || 0);
+  const iso = ms => new Date(ms).toISOString().slice(0, 16) + "Z";
+  // Bars where a series goes from flat to a position, or flips side.
+  const entries = series => series.filter(([, dir], i) => dir !== 0 && (i === 0 ? false : series[i - 1][1] !== dir)).map(([openTime, dir]) => ({ openTime: iso(openTime), direction: dir === 2 ? null : dir }));
+  const scratch = await mkdtemp(path.join(tmpdir(), "audit-replay-"));
+  const rows = [];
+  try {
+    for (const uuid of pins) {
+      const combo = boardCombos.find(candidate => candidate.uuid === uuid);
+      const symbol = combo?.params?.binanceSymbol ?? combo?.params?.symbol ?? null;
+      const row = { symbol, uuid, method: combo?.params?.method ?? null, interval: combo?.params?.interval ?? null };
+      rows.push(row);
+      const startedAt = performance.now();
+      try {
+        if (!combo || !symbol) throw Error("pinned combo is not on the leaderboard");
+        const step = intervalMs(combo.params.interval);
+        const bars = Number(combo.params.bars);
+        if (!step || !(bars > 0)) throw Error("combo has no usable interval or bars");
+        const file = path.join(scratch, uuid + ".json");
+        await writeFile(file, JSON.stringify({ combos: [combo] }));
+        const wanted = Math.ceil(windowMs / step) + 2;
+        // The CLI reads at most 1000 bars from the exchange, so the closed klines are
+        // fetched here (public endpoint, no credentials) and passed as a file.
+        const spot = combo.params.market === "spot";
+        const klines = [];
+        for (let endTime = null; klines.length < bars + 1;) {
+          const url = `${spot ? "https://api.binance.com/api/v3" : "https://fapi.binance.com/fapi/v1"}/klines?symbol=${encodeURIComponent(symbol)}&interval=${combo.params.interval}&limit=1000${endTime == null ? "" : "&endTime=" + endTime}`;
+          const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+          if (!response.ok) throw Error(`HTTP ${response.status} fetching klines`);
+          const page = await response.json();
+          if (!Array.isArray(page) || page.length === 0) break;
+          klines.unshift(...page);
+          endTime = page[0][0] - 1;
+          if (page.length < 1000) break;
+        }
+        const now = Date.now();
+        const closed = klines.filter(kline => kline[6] < now).slice(-bars);
+        if (closed.length < Math.min(bars, wanted + 200)) throw Error(`only ${closed.length} closed klines available`);
+        const data = path.join(scratch, uuid + ".csv");
+        await writeFile(data, "openTimeMs,open,high,low,close,volume,closeTimeMs\n" + closed.map(kline => kline.slice(0, 7).join(",")).join("\n") + "\n");
+        const stdout = await run([
+          "+RTS", "-N2", "-M2g", "-RTS", "--data", data, "--price-column", "close", "--high-column", "high", "--low-column", "low",
+          ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(closed.length),
+          "--backtest-ratio", String(Math.min(0.9, wanted / closed.length)),
+          "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags,
+          // Live bots take this setting from the environment; the CLI needs the flag and the symbol to map.
+          ...(/^(true|1|yes|on)$/i.test(env.TRADER_CROSS_EXCHANGE_COINBASE ?? "") ? ["--cross-exchange-coinbase", "--cross-exchange-symbol", symbol] : []),
+          "--json",
+        ], scratch);
+        const backtest = JSON.parse(stdout).backtest;
+        // Decision state per bar: a trade is held from the bar whose close opened it
+        // (entryIndex) up to the bar before its exit. positions[i] is the position left
+        // after the following bar, so an intrabar stop or target there would hide the
+        // decision; it supplies the side and any position not closed by a trade. A trade
+        // stopped out in its first bar has no recorded side (UNKNOWN_SIDE).
+        const UNKNOWN_SIDE = 2;
+        const state = backtest.positions.map(direction);
+        for (const trade of backtest.trades ?? []) {
+          const first = trade.entryIndex, last = Math.max(first, trade.exitIndex - 1);
+          if (!(first >= 0 && last < state.length)) continue;
+          const side = state.slice(first, last + 1).find(dir => dir !== 0) ?? UNKNOWN_SIDE;
+          for (let i = first; i <= last; i += 1) if (state[i] === 0) state[i] = side;
+        }
+        const covered = backtest.openTimes[0];
+        if (!(covered <= fromMs + 2 * step)) throw Error(`replay covers only ${((Date.now() - covered) / 86400000).toFixed(1)} of 30 days`);
+        const replay = state.map((dir, i) => [backtest.openTimes[i], dir]).filter(([openTime]) => openTime >= fromMs);
+        const same = (replayDir, liveDir) => replayDir === liveDir || (replayDir === UNKNOWN_SIDE && liveDir !== 0);
+        const ops = await opsInWindow("bot.bar", symbol, Math.max(step * 2000, 86400000));
+        const liveByBar = new Map();
+        const liveReasonByBar = new Map();
+        let otherCombo = 0;
+        for (const op of ops.slice().sort((a, b) => a.atMs - b.atMs)) {
+          const bar = op.result ?? {};
+          if (typeof bar.openTime !== "number") continue;
+          if (op.comboUuid !== uuid || bar.interval !== combo.params.interval) { otherCombo += 1; continue; }
+          liveByBar.set(bar.openTime, direction(bar.position));
+          // Present on bars recorded by builds that store the decision with the bar.
+          if (bar.reason != null || bar.action != null) liveReasonByBar.set(bar.openTime, { action: safeText(bar.action ?? "").slice(0, 60) || null, outcome: safeText(bar.outcome ?? "").slice(0, 30) || null, reason: bar.reason == null ? null : safeText(bar.reason).slice(0, 80) });
+        }
+        const live = [...liveByBar.entries()].sort((a, b) => a[0] - b[0]);
+        const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
+        const differing = compared.filter(([openTime, dir]) => !same(dir, liveByBar.get(openTime)));
+        const orders = (await opsInWindow("bot.order", symbol, 5 * 86400000)).filter(op => op.comboUuid === uuid && op.result?.interval === combo.params.interval);
+        // What the live bot reported right after each differing bar closed (halt, error),
+        // and the outcome of its order attempts: outcome fields only.
+        const differingBars = [];
+        for (const [openTime, dir] of differing.slice(-12)) {
+          const after = ((await request(`/ops?kind=bot.status&symbol=${encodeURIComponent(symbol)}&fromMs=${openTime + step}&toMs=${openTime + 2 * step}&limit=5000`)).ops ?? []).sort((a, b) => a.atMs - b.atMs)[0]?.result;
+          differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveDecision: liveReasonByBar.get(openTime) ?? null, liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
+        }
+        const liveOrders = orders.slice().sort((a, b) => a.atMs - b.atMs).slice(-12).map(op => {
+          const order = op.result?.event?.order ?? {};
+          const risk = order.marketRisk;
+          return { at: iso(op.atMs), opSide: op.result?.event?.opSide ?? null, sent: order.sent, side: order.side, status: order.status, reduceOnly: order.reduceOnly, filled: (order.executedQty ?? 0) > 0, message: safeText(order.message).slice(0, 200), marketRisk: risk ? { allowed: risk.allowed, reasons: (risk.reasons ?? []).slice(0, 6).map(safeText) } : null };
+        });
+        Object.assign(row, {
+          historyBars: closed.length, replayFrom: iso(covered),
+          replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntryCount: entries(replay).length, replayEntries: entries(replay).slice(-12),
+          liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntryCount: entries(live).length, liveEntries: entries(live).slice(-12),
+          liveOrderEvents: orders.length,
+          comparedBars: compared.length, agreeingBars: compared.length - differing.length,
+          differingBarCount: differing.length, differingBars, liveOrders,
+          replayLatestAction: safeText(backtest.latestSignal?.action ?? "").slice(0, 60) || null,
+        });
+      } catch (error) { row.error = safeError(error); }
+      row.durationMs = Math.round(performance.now() - startedAt);
+    }
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+  const sum = key => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
+  return {
+    windowDays: 30, fromMs,
+    totals: { pins: rows.length, failed: rows.filter(row => row.error).length, replayBars: sum("replayBars"), comparedBars: sum("comparedBars"), agreeingBars: sum("agreeingBars"), replayEntries: sum("replayEntryCount"), liveEntries: sum("liveEntryCount"), liveOrderEvents: sum("liveOrderEvents") },
+    pins: rows,
   };
 });
 await attempt("journal", async () => {
