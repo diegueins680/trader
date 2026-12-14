@@ -1,8 +1,13 @@
 // Run inside the API container. Credentials stay in that container; output is a
 // bounded operational report. The only POST calls Binance's test-order probe.
 // Order journal rows report outcome fields only (no ids, sizes or payloads).
+// On the trading role it also replays each pinned combo with the server's own
+// binary (read-only CLI backtest on public klines, credentials removed from its
+// environment) and compares it with the positions the live bots recorded.
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { open, readFile, readdir, stat } from "node:fs/promises";
+import { mkdtemp, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 const env = process.env;
@@ -80,9 +85,11 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("binanceTest", async () 
   const probe = await request("/binance/keys", { platform: "binance", market: "futures", binanceSymbol: "BNBUSDT", orderQuote: 10 });
   return { market: probe.market, testnet: probe.testnet, signed: probe.signed, tradeTest: probe.tradeTest };
 });
+let boardCombos = [];
 await attempt("leaderboard", async () => {
   const board = await request("/optimizer/combos");
   const combos = board.combos ?? [];
+  boardCombos = combos;
   const symbols = (env.TRADER_BOT_SYMBOLS ?? "").split(",");
   const pins = (env.TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS ?? "").split(",");
   const missing = ["AAVEUSDT", "ATOMUSDT", "DOGEUSDT", "ETHUSDT", "FILUSDT", "LINKUSDT", "SOLUSDT"];
@@ -117,6 +124,87 @@ await attempt("leaderboard", async () => {
       })),
     })),
     replacements: missing.map(symbol => ({ symbol, strict: combos.filter(combo => (combo.params?.binanceSymbol ?? combo.params?.symbol) === symbol && combo.processing?.tier === "deployable" && !combo.processing?.relaxed).slice(0, 5).map(row) })),
+  };
+});
+// Replay: run every pinned combo through the live adoption path over the last 30
+// days and compare, bar by bar, with the position the live bot recorded ("bot.bar"
+// operations). Output is limited to counts, directions and bar times.
+if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
+  const windowMs = 30 * 86400000;
+  const fromMs = Date.now() - windowMs;
+  const pins = (env.TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS ?? "").split(",").filter(Boolean);
+  const intervalMs = text => {
+    const match = /^(\d+)([mhdw])$/.exec(text ?? "");
+    return match ? Number(match[1]) * { m: 60000, h: 3600000, d: 86400000, w: 604800000 }[match[2]] : null;
+  };
+  // The child gets no credentials, database, state, journal or bucket settings, and runs in a scratch directory.
+  const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !/secret|token|password|key|credential|db_url|database|journal|state|s3_|aws|ops_|webhook|trade_log/i.test(key)));
+  const adoptionFlags = [
+    ...(env.TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP ? ["--adoption-max-position-size-cap", env.TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP] : []),
+    ...(/^(true|1)$/i.test(env.TRADER_BOT_START_ADOPTION_RELAX_GATES ?? "") ? ["--adoption-relax-gates"] : []),
+    ...(env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT ? ["--adoption-relax-target-count", env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT] : []),
+  ];
+  const run = (args, cwd) => new Promise((resolve, reject) => execFile("trader-hs", args, { cwd, env: childEnv, timeout: 150000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => error ? reject(Error(`replay exited ${error.code ?? error.signal}: ${safeText(String(stderr).trim().split("\n").at(-1))}`)) : resolve(stdout)));
+  const direction = value => Math.sign(Number(value) || 0);
+  const iso = ms => new Date(ms).toISOString().slice(0, 16) + "Z";
+  // Bars where a series goes from flat to a position, or flips side.
+  const entries = series => series.filter(([, dir], i) => dir !== 0 && (i === 0 ? false : series[i - 1][1] !== dir)).map(([openTime, dir]) => ({ openTime: iso(openTime), direction: dir }));
+  const scratch = await mkdtemp(path.join(tmpdir(), "audit-replay-"));
+  const rows = [];
+  try {
+    for (const uuid of pins) {
+      const combo = boardCombos.find(candidate => candidate.uuid === uuid);
+      const symbol = combo?.params?.binanceSymbol ?? combo?.params?.symbol ?? null;
+      const row = { symbol, uuid, method: combo?.params?.method ?? null, interval: combo?.params?.interval ?? null };
+      rows.push(row);
+      const startedAt = performance.now();
+      try {
+        if (!combo || !symbol) throw Error("pinned combo is not on the leaderboard");
+        const step = intervalMs(combo.params.interval);
+        const bars = Number(combo.params.bars);
+        if (!step || !(bars > 0)) throw Error("combo has no usable interval or bars");
+        const file = path.join(scratch, uuid + ".json");
+        await writeFile(file, JSON.stringify({ combos: [combo] }));
+        const wanted = Math.ceil(windowMs / step) + 2;
+        const stdout = await run([
+          "+RTS", "-N2", "-M2g", "-RTS", "--platform", "binance", ...(combo.params.market === "spot" ? [] : ["--futures"]),
+          "--binance-symbol", symbol, "--interval", combo.params.interval, "--bars", String(bars),
+          "--backtest-ratio", String(Math.min(0.5, wanted / bars)),
+          "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags, "--json",
+        ], scratch);
+        const backtest = JSON.parse(stdout).backtest;
+        // positions[i] is the position decided at the close of the bar opened at openTimes[i].
+        const replay = backtest.positions.map((position, i) => [backtest.openTimes[i], direction(position)]).filter(([openTime]) => openTime >= fromMs);
+        const ops = (await request(`/ops?kind=bot.bar&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=5000`)).ops ?? [];
+        const liveByBar = new Map();
+        let otherCombo = 0;
+        for (const op of ops.slice().sort((a, b) => a.atMs - b.atMs)) {
+          const bar = op.result ?? {};
+          if (typeof bar.openTime !== "number") continue;
+          if (op.comboUuid !== uuid || bar.interval !== combo.params.interval) { otherCombo += 1; continue; }
+          liveByBar.set(bar.openTime, direction(bar.position));
+        }
+        const live = [...liveByBar.entries()].sort((a, b) => a[0] - b[0]);
+        const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
+        const differing = compared.filter(([openTime, dir]) => liveByBar.get(openTime) !== dir);
+        const orders = (await request(`/ops?kind=bot.order&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=500`)).ops ?? [];
+        Object.assign(row, {
+          replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntries: entries(replay).slice(-12),
+          liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntries: entries(live).slice(-12),
+          liveOrderEvents: orders.length,
+          comparedBars: compared.length, agreeingBars: compared.length - differing.length,
+          differingBars: differing.slice(-12).map(([openTime, dir]) => ({ openTime: iso(openTime), replay: dir, live: liveByBar.get(openTime) })),
+          replayLatestAction: safeText(backtest.latestSignal?.action ?? "").slice(0, 60) || null,
+        });
+      } catch (error) { row.error = safeError(error); }
+      row.durationMs = Math.round(performance.now() - startedAt);
+    }
+  } finally { await rm(scratch, { recursive: true, force: true }); }
+  const sum = key => rows.reduce((total, row) => total + (row[key] ?? 0), 0);
+  return {
+    windowDays: 30, fromMs,
+    totals: { pins: rows.length, failed: rows.filter(row => row.error).length, replayBars: sum("replayBars"), comparedBars: sum("comparedBars"), agreeingBars: sum("agreeingBars"), replayEntries: rows.reduce((total, row) => total + (row.replayEntries?.length ?? 0), 0), liveEntries: rows.reduce((total, row) => total + (row.liveEntries?.length ?? 0), 0), liveOrderEvents: sum("liveOrderEvents") },
+    pins: rows,
   };
 });
 await attempt("journal", async () => {
