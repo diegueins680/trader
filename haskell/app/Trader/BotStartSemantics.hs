@@ -1,4 +1,5 @@
 module Trader.BotStartSemantics (
+    orderRejectionDefinitive,
     botTradeEnabledFromApi,
     botStartSymbolDisabled,
     botStartupBacktestRoiAcceptable,
@@ -42,8 +43,10 @@ module Trader.BotStartSemantics (
     comboOpenThresholdWithinAdoptionCeiling,
 ) where
 
-import Data.Char (isSpace, toUpper)
+import Data.Char (isDigit, isSpace, toUpper)
+import Data.List (isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
+import Text.Read (readMaybe)
 
 import Trader.CostCalibration (venueMinEdgeFloor, venueRoundTripCostFloor)
 import Trader.Text (dedupeStable, normalizeKey)
@@ -111,6 +114,25 @@ positive limits, or the ceiling when the request carries none. Without an
 active ceiling the requested limit is returned unchanged, so deployments that
 configure no ceiling keep their existing behaviour.
 -}
+
+{- | Whether an order-placement error text proves the venue refused the order.
+Parameter, balance and filter rejections carry a Binance code of -1100 or
+lower ("Binance code -2019: ..."). Anything else (no code, a transport
+failure, or the -10xx server codes such as -1007 "timeout, status unknown")
+leaves the order's fate open: it may have been accepted.
+-}
+orderRejectionDefinitive :: String -> Bool
+orderRejectionDefinitive = go
+  where
+    marker = "Binance code "
+    go [] = False
+    go rest@(_ : more)
+        | marker `isPrefixOf` rest =
+            case readMaybe (takeWhile (\c -> c == '-' || isDigit c) (drop (length marker) rest)) :: Maybe Int of
+                Just code -> code <= -1100
+                Nothing -> False
+        | otherwise = go more
+
 tightenExposureLimit :: Maybe Double -> Maybe Double -> Maybe Double
 tightenExposureLimit ceiling requested =
     case (activeLimit ceiling, activeLimit requested) of
