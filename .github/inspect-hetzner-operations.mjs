@@ -145,6 +145,18 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
     ...(env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT ? ["--adoption-relax-target-count", env.TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT] : []),
   ];
   const run = (args, cwd) => new Promise((resolve, reject) => execFile("trader-hs", args, { cwd, env: childEnv, timeout: 150000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => error ? reject(Error(`replay exited ${error.code ?? error.signal}: ${safeText(String(stderr).trim().split("\n").slice(-4).join(" | "))}`)) : resolve(stdout)));
+  // One request returns at most 5000 operations (the newest), so the window is read in
+  // time slices that each hold fewer; a full slice means records were dropped.
+  const opsInWindow = async (kind, symbol, sliceMs) => {
+    const all = [];
+    const until = Date.now();
+    for (let from = fromMs; from < until; from += sliceMs) {
+      const page = (await request(`/ops?kind=${kind}&symbol=${encodeURIComponent(symbol)}&fromMs=${from}&toMs=${Math.min(until, from + sliceMs) - 1}&limit=5000`)).ops ?? [];
+      if (page.length >= 5000) throw Error(`more than 5000 ${kind} operations in one slice`);
+      all.push(...page);
+    }
+    return all;
+  };
   const direction = value => Math.sign(Number(value) || 0);
   const iso = ms => new Date(ms).toISOString().slice(0, 16) + "Z";
   // Bars where a series goes from flat to a position, or flips side.
@@ -209,7 +221,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         if (!(covered <= fromMs + 2 * step)) throw Error(`replay covers only ${((Date.now() - covered) / 86400000).toFixed(1)} of 30 days`);
         const replay = state.map((dir, i) => [backtest.openTimes[i], dir]).filter(([openTime]) => openTime >= fromMs);
         const same = (replayDir, liveDir) => replayDir === liveDir || (replayDir === UNKNOWN_SIDE && liveDir !== 0);
-        const ops = (await request(`/ops?kind=bot.bar&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=5000`)).ops ?? [];
+        const ops = await opsInWindow("bot.bar", symbol, Math.max(step * 2000, 86400000));
         const liveByBar = new Map();
         let otherCombo = 0;
         for (const op of ops.slice().sort((a, b) => a.atMs - b.atMs)) {
@@ -221,7 +233,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const live = [...liveByBar.entries()].sort((a, b) => a[0] - b[0]);
         const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
         const differing = compared.filter(([openTime, dir]) => !same(dir, liveByBar.get(openTime)));
-        const orders = (await request(`/ops?kind=bot.order&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=500`)).ops ?? [];
+        const orders = await opsInWindow("bot.order", symbol, 5 * 86400000);
         // What the live bot reported right after each differing bar closed (halt, error),
         // and the outcome of its order attempts: outcome fields only.
         const differingBars = [];
