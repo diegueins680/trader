@@ -11689,7 +11689,7 @@ botStartupEntryGuard ctrl tenantKey sym args =
                 sameBase = [s | isJust base, s <- openPeers, botBaseAsset (botArgs s) (botSymbol s) == base]
                 reservedSameBase = [r | isJust base, (rsym, r) <- reservations, botBaseAsset args rsym == base]
                 grossNow = sum (map botStateOpenExposure peers) + sum [abs r | (_, r) <- reservations]
-                netNow = sum (map peerSigned peers) + sum (map snd reservations)
+                netNow = sum (map peerSigned peers)
                 baseNow = sum (map botStateOpenExposure sameBase) + sum (map abs reservedSameBase)
                 over lim value =
                     case lim of
@@ -11704,7 +11704,7 @@ botStartupEntryGuard ctrl tenantKey sym args =
                     | atCount (argMaxOpenPositions args) (length openPeers + length reservations) = Just "MAX_OPEN_POSITIONS"
                     | atCount (argMaxOpenPerBase args) (length sameBase + length reservedSameBase) = Just "MAX_OPEN_PER_BASE"
                     | over (argMaxGrossExposure args) (grossNow + size) = Just "MAX_GROSS_EXPOSURE"
-                    | over (argMaxNetExposure args) (abs (netNow + signed)) = Just "MAX_NET_EXPOSURE"
+                    | over (argMaxNetExposure args) (worstCaseNetExposure (netNow + signed) (map snd reservations)) = Just "MAX_NET_EXPOSURE"
                     | over (argMaxExposurePerBase args) (baseNow + size) = Just "MAX_EXPOSURE_PER_BASE"
                     | otherwise = Nothing
             case blockReason of
@@ -11716,6 +11716,14 @@ botStartupEntryGuard ctrl tenantKey sym args =
                     -- Reserve the signed entry until this bot is published, whatever the fill.
                     atomicModifyIORef' (bcStartupExposure ctrl) (\rs -> ((tenantKey, normalizeSymbol sym, signed) : rs, ()))
                     pure (Just out)
+
+{- | Largest absolute net exposure reachable when each signed startup reservation
+may end up anywhere between unfilled and fully filled: an unconfirmed entry
+never offsets exposure on the other side.
+-}
+worstCaseNetExposure :: Double -> [Double] -> Double
+worstCaseNetExposure net reservations =
+    max (abs (net + sum (filter (> 0) reservations))) (abs (net + sum (filter (< 0) reservations)))
 
 -- | Signed startup entries (symbol, size) of bots that are not published yet.
 botStartupReservations :: BotController -> TenantKey -> IO [(String, Double)]
@@ -16343,7 +16351,7 @@ botApplyKline acquireEntryLock mOps metrics mJournal mWebhook topCombosCtx ctrl 
         grossExposureNow =
             sum [abs (signedSizeFor s) | s <- allStates] + sum [abs r | (_, r) <- startupReservations]
         netExposureNow =
-            sum [signedSizeFor s | s <- allStates] + sum (map snd startupReservations)
+            sum [signedSizeFor s | s <- allStates]
         baseExposureNow =
             case baseAssetNow of
                 Nothing -> 0
@@ -16481,7 +16489,7 @@ botApplyKline acquireEntryLock mOps metrics mJournal mWebhook topCombosCtx ctrl 
                 _ -> False
         netExposureBlocked =
             case argMaxNetExposure args of
-                Just lim | lim > 0 -> abs netExposureAfter > lim
+                Just lim | lim > 0 -> worstCaseNetExposure netExposureAfter (map snd startupReservations) > lim
                 _ -> False
         baseExposureBlocked =
             case argMaxExposurePerBase args of
