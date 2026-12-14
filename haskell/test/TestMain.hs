@@ -37,7 +37,7 @@ import Trader.App.Runtime (hashKeyHex, resolveTenantKeyFromParams, resolveTenant
 import Trader.Binance (BinanceTrade (..), FuturesPositionRisk (..), Kline (..), binanceExceptionSummary, futuresPositionRiskLeverageSane)
 import Trader.BinanceTradeAnalysis (attachBinanceTradeMaxPnl, binanceTradeMaxPnlKlineRanges)
 import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreRiskHaltFromStatus, restoreTradeMemoryFromStatus)
-import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
+import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, orderRejectionDefinitive, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
 import Trader.CapitalPreservation (
     CapitalPreservationConfig (..),
     CapitalPreservationReport (..),
@@ -551,6 +551,7 @@ import Trader.Trading (
     BacktestCostAttribution (..),
     BacktestResult (..),
     EnsembleConfig (..),
+    ExchangeCloseBooking (..),
     ExitReason (..),
     IntrabarFill (..),
     OutcomeWeightConfig (..),
@@ -567,6 +568,7 @@ import Trader.Trading (
     emptyBacktestCostAttribution,
     entryEdge,
     entryGatesOk,
+    exchangeCloseBooking,
     exitReasonFromCode,
     feeBufferOk,
     mkEntryGateState,
@@ -628,6 +630,7 @@ main = do
     testVolConfHoldPreservesLivePosition
     testRiskHaltSurvivesRestart
     testMinExpectancyArmsAfterWarmup
+    testExchangeCloseBooksStopLoss
     testLongShortFlipCountsExitAndEntryTurnover
     testIntrabarTakeProfitUsesExitBarCost
     testIntrabarRoundTripRecordsExposure
@@ -10562,6 +10565,50 @@ testMinExpectancyArmsAfterWarmup = do
     assert
         "a minimum-expectancy limit is in force once expectancy is evaluable"
         (armedMinExpectancy (Just 0.001) (Just (-0.002)) == Just 0.001 && isNothing (armedMinExpectancy Nothing (Just 0.1)))
+
+testExchangeCloseBooksStopLoss :: IO ()
+testExchangeCloseBooksStopLoss = do
+    let near a b = abs (a - b) < 1e-9
+        book sl tp dir = exchangeCloseBooking sl tp dir 100 100 0.5 0.001 1
+        longStop = book (Just 0.02) (Just 0.04) 1 100 101 97 99
+        longBoth = book (Just 0.02) (Just 0.04) 1 100 105 97 99
+        longTarget = book (Just 0.02) (Just 0.04) 1 100 105 99 104.5
+        shortStop = book (Just 0.02) (Just 0.04) (-1) 100 103 99 101
+        longGap = book (Just 0.02) (Just 0.04) 1 96 97 95 96.5
+        shortGap = book (Just 0.02) (Just 0.04) (-1) 104 105 103 104
+        noLevels = book Nothing Nothing 1 100 101 97 98
+        badBar = exchangeCloseBooking (Just 0.02) Nothing 1 100 100 0.5 0.001 1 (0 / 0) (0 / 0) (0 / 0) (0 / 0)
+    assert
+        "an exchange-side stop books the stop level and one side of costs"
+        ( ecbExitReason longStop == ExitStopLoss
+            && near (ecbExitPrice longStop) 98
+            && near (ecbExitEquity longStop) (0.99 * 0.999)
+            && near (ecbFeeCost longStop) (0.99 * 0.001)
+        )
+    assert
+        "a candle that touched both levels books the stop"
+        (ecbExitReason longBoth == ExitStopLoss)
+    assert
+        "an exchange-side target books the target level"
+        (ecbExitReason longTarget == ExitTakeProfit && near (ecbExitPrice longTarget) 104)
+    assert
+        "a short stop books the level above entry as a loss"
+        (ecbExitReason shortStop == ExitStopLoss && near (ecbExitPrice shortStop) 102 && ecbExitEquity shortStop < 1)
+    assert
+        "a candle that opens beyond the stop books the open, not the level"
+        (near (ecbExitPrice longGap) 96 && near (ecbExitPrice shortGap) 104 && ecbExitReason longGap == ExitStopLoss)
+    assert
+        "definitive venue rejections are told apart from ambiguous failures"
+        ( orderRejectionDefinitive "futures/order(limit) HTTP 400: Binance code -2019: Margin is insufficient."
+            && not (orderRejectionDefinitive "futures/order(limit) HTTP 503: Binance code -1007: Timeout waiting for response from backend server.")
+            && not (orderRejectionDefinitive "HttpExceptionRequest ResponseTimeout")
+        )
+    assert
+        "without a configured level the candle close is booked"
+        (ecbExitReason noLevels == ExitOther "EXCHANGE_RECONCILE" && near (ecbExitPrice noLevels) 98 && near (ecbExitEquity noLevels) (0.99 * 0.999))
+    assert
+        "a non-finite candle falls back to the last marked price and still pays costs"
+        (near (ecbExitPrice badBar) 100 && near (ecbExitEquity badBar) 0.999)
 
 testSnapshotRestartRestoresMemoryWithoutExposureScenario :: IO ()
 testSnapshotRestartRestoresMemoryWithoutExposureScenario = do

@@ -3,6 +3,8 @@
 
 module Trader.Trading (
     armedMinExpectancy,
+    ExchangeCloseBooking (..),
+    exchangeCloseBooking,
     BacktestCostAttribution (..),
     BacktestResult (..),
     emptyBacktestCostAttribution,
@@ -389,6 +391,75 @@ protectiveExitReentryLockEvents exitReason =
 in force yet, so it is withheld instead of tripping @EXPECTANCY_INVALID@ on
 the first bar (which made any configured limit halt all trading).
 -}
+
+-- | How a position that the exchange closed on its own is booked.
+data ExchangeCloseBooking = ExchangeCloseBooking
+    { ecbExitPrice :: !Double
+    , ecbExitEquity :: !Double
+    , ecbFeeCost :: !Double
+    , ecbExitReason :: !ExitReason
+    }
+    deriving (Eq, Show)
+
+{- | Book a position the bot still held but the exchange no longer has, which
+is normally its protective stop or target filling between candles.
+
+Booking it at the last marked equity with no fee (the old behaviour) hid every
+exchange-side stop-out from the equity curve, so drawdown and daily-loss
+limits never saw those losses. The exit is estimated from the candle that just
+closed: the stop level if the candle traded through it (checked first, so a
+candle that touched both levels books the loss), else the target level, else
+the candle's close. Equity moves from the last marked price to that exit and
+then pays one side of costs.
+
+Arguments: stop-loss and take-profit fractions, +1 long or -1 short, entry
+price, last marked price, position size, one-side cost fraction for that size,
+last marked equity, and the closed candle's open, high, low and close. A stop
+the candle gapped through is booked at the open. The fee is
+reported in equity units, as the simulator's trades report it. Non-finite or
+non-positive inputs fall back to the last marked price, so the result is always
+finite and never above what the inputs support.
+-}
+exchangeCloseBooking :: Maybe Double -> Maybe Double -> Int -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> Double -> ExchangeCloseBooking
+exchangeCloseBooking mStopLoss mTakeProfit dir entryPx lastPx size costFrac lastEq barOpen barHigh barLow barClose =
+    ExchangeCloseBooking
+        { ecbExitPrice = exitPx
+        , ecbExitEquity = exitEq
+        , ecbFeeCost = grossEq * cost
+        , ecbExitReason = reason
+        }
+  where
+    ok x = finiteDouble x && x > 0
+    level frac sign =
+        case frac of
+            Just f | finiteDouble f && f > 0 && ok entryPx -> Just (entryPx * (1 + sign * f))
+            _ -> Nothing
+    long = dir >= 0
+    stopLevel = level mStopLoss (if long then -1 else 1)
+    targetLevel = level mTakeProfit (if long then 1 else -1)
+    -- A candle that opens beyond the stop fills at the open, not at the level.
+    stopFill lvl
+        | not (ok barOpen) = lvl
+        | long = min lvl barOpen
+        | otherwise = max lvl barOpen
+    stopHit lvl = if long then ok barLow && barLow <= lvl else ok barHigh && barHigh >= lvl
+    targetHit lvl = if long then ok barHigh && barHigh >= lvl else ok barLow && barLow <= lvl
+    (exitPx0, reason) =
+        case (stopLevel, targetLevel) of
+            (Just lvl, _) | stopHit lvl -> (stopFill lvl, ExitStopLoss)
+            (_, Just lvl) | targetHit lvl -> (lvl, ExitTakeProfit)
+            _ -> (barClose, ExitOther "EXCHANGE_RECONCILE")
+    exitPx = if ok exitPx0 then exitPx0 else lastPx
+    s = if finiteDouble size then max 0 size else 0
+    move =
+        if ok exitPx && ok lastPx
+            then (if long then 1 else -1) * (exitPx / lastPx - 1)
+            else 0
+    cost = if finiteDouble costFrac then max 0 (min 1 costFrac) else 0
+    eq0 = if finiteDouble lastEq then max 0 lastEq else 0
+    grossEq = eq0 * max 0 (1 + s * move)
+    exitEq = grossEq * (1 - cost)
+
 armedMinExpectancy :: Maybe Double -> Maybe Double -> Maybe Double
 armedMinExpectancy limit expectancy =
     case expectancy of
