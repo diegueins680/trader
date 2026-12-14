@@ -166,9 +166,28 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const file = path.join(scratch, uuid + ".json");
         await writeFile(file, JSON.stringify({ combos: [combo] }));
         const wanted = Math.ceil(windowMs / step) + 2;
+        // The CLI reads at most 1000 bars from the exchange, so the closed klines are
+        // fetched here (public endpoint, no credentials) and passed as a file.
+        const spot = combo.params.market === "spot";
+        const klines = [];
+        for (let endTime = null; klines.length < bars + 1;) {
+          const url = `${spot ? "https://api.binance.com/api/v3" : "https://fapi.binance.com/fapi/v1"}/klines?symbol=${encodeURIComponent(symbol)}&interval=${combo.params.interval}&limit=1000${endTime == null ? "" : "&endTime=" + endTime}`;
+          const response = await fetch(url, { signal: AbortSignal.timeout(30000) });
+          if (!response.ok) throw Error(`HTTP ${response.status} fetching klines`);
+          const page = await response.json();
+          if (!Array.isArray(page) || page.length === 0) break;
+          klines.unshift(...page);
+          endTime = page[0][0] - 1;
+          if (page.length < 1000) break;
+        }
+        const now = Date.now();
+        const closed = klines.filter(kline => kline[6] < now).slice(-bars);
+        if (closed.length < Math.min(bars, wanted + 200)) throw Error(`only ${closed.length} closed klines available`);
+        const data = path.join(scratch, uuid + ".csv");
+        await writeFile(data, "openTimeMs,open,high,low,close,volume,closeTimeMs\n" + closed.map(kline => kline.slice(0, 7).join(",")).join("\n") + "\n");
         const stdout = await run([
-          "+RTS", "-N2", "-M2g", "-RTS", "--platform", "binance", ...(combo.params.market === "spot" ? [] : ["--futures"]),
-          "--binance-symbol", symbol, "--interval", combo.params.interval, "--bars", String(bars),
+          "+RTS", "-N2", "-M2g", "-RTS", "--data", data, "--price-column", "close", "--high-column", "high", "--low-column", "low",
+          ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(closed.length),
           "--backtest-ratio", String(Math.min(0.5, wanted / bars)),
           "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags, "--json",
         ], scratch);
@@ -189,6 +208,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const differing = compared.filter(([openTime, dir]) => liveByBar.get(openTime) !== dir);
         const orders = (await request(`/ops?kind=bot.order&symbol=${encodeURIComponent(symbol)}&fromMs=${fromMs}&limit=500`)).ops ?? [];
         Object.assign(row, {
+          historyBars: closed.length,
           replayBars: replay.length, replayBarsInPosition: replay.filter(([, dir]) => dir !== 0).length, replayEntries: entries(replay).slice(-12),
           liveBars: live.length, liveBarsOnOtherComboOrInterval: otherCombo, liveBarsInPosition: live.filter(([, dir]) => dir !== 0).length, liveEntries: entries(live).slice(-12),
           liveOrderEvents: orders.length,
