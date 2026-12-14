@@ -403,6 +403,7 @@ import Trader.SignalGates (
     PredictorLiveness (..),
     SignalGateConfig (..),
     SignalThresholdBoundary (..),
+    confidenceEntryScale,
     defaultSignalGateConfig,
     directionalityWeakBandConfirmed,
     directionalityWeakBandConfirmedWithConfig,
