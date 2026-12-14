@@ -15748,21 +15748,28 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
             held <- atomicModifyIORef' heldRef (False,)
             when held (putMVar lock ())
         published st' = publish st' >> pure st'
+        -- Exposure the exchange reconcile found is published under the lock
+        -- at once, so other bots count it while this candle's unlocked work runs.
+        publishReconciled st' = withMVar lock (\_ -> publish st')
     r <-
         if draining
             then pure (Right st)
-            else trySync (botApplyKline acquire mOps metrics mJournal mWebhook topCombosCtx ctrl st k >>= published) `finally` release :: IO (Either SomeException BotState)
+            else trySync (botApplyKline acquire publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st k >>= published) `finally` release :: IO (Either SomeException BotState)
     case r of
         Right st' -> pure st'
         Left ex -> do
             now <- getTimestampMs
             pure st{botError = Just (show ex), botUpdatedAtMs = now, botLastOpenTime = kOpenTime k}
 
--- | Applies one closed candle; @acquireEntryLock@ is run once, just before the other bots' exposure is read (see 'botApplyKlineSafe').
-botApplyKline :: IO () -> Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
-botApplyKline acquireEntryLock mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
+{- | Applies one closed candle; @acquireEntryLock@ is run once, just before the other bots' exposure is read,
+and @publishReconciled@ publishes a position or size the exchange reconcile changed (see 'botApplyKlineSafe').
+-}
+botApplyKline :: IO () -> (BotState -> IO ()) -> Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
+botApplyKline acquireEntryLock publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
     now <- getTimestampMs
     (st, exchangeCloseEq) <- reconcileBotPositionWithExchange mOps mJournal now st0 k
+    let signedExposure s = fromIntegral (vectorLastOr 0 (botPositions s)) * botStateOpenExposure s :: Double
+    when (signedExposure st /= signedExposure st0) (publishReconciled st)
     -- Realized fills recalibrate the slippage assumption for this bar, so the
     -- entry fee-buffer gates and per-order cost accounting price trades at
     -- what execution actually costs instead of the static --slippage guess.
