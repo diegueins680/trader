@@ -197,16 +197,17 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         if (closed.length < Math.min(bars, wanted + 200)) throw Error(`only ${closed.length} closed klines available`);
         const data = path.join(scratch, uuid + ".csv");
         await writeFile(data, "openTimeMs,open,high,low,close,volume,closeTimeMs\n" + closed.map(kline => kline.slice(0, 7).join(",")).join("\n") + "\n");
-        const stdout = await run([
-          "+RTS", "-N2", "-M2g", "-RTS", "--data", data, "--price-column", "close", "--high-column", "high", "--low-column", "low",
-          ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(closed.length),
-          "--backtest-ratio", String(Math.min(0.9, wanted / closed.length)),
-          "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags,
+        const header = "openTimeMs,open,high,low,close,volume,closeTimeMs\n";
+        const replayOn = async (dataFile, barCount, comboFile = file) => JSON.parse(await run([
+          "+RTS", "-N2", "-M2g", "-RTS", "--data", dataFile, "--price-column", "close", "--high-column", "high", "--low-column", "low",
+          ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(barCount),
+          "--backtest-ratio", String(Math.min(0.9, wanted / barCount)),
+          "--adopt-combo-file", comboFile, "--adopt-combo-uuid", uuid, ...adoptionFlags,
           // Live bots take this setting from the environment; the CLI needs the flag and the symbol to map.
           ...(/^(true|1|yes|on)$/i.test(env.TRADER_CROSS_EXCHANGE_COINBASE ?? "") ? ["--cross-exchange-coinbase", "--cross-exchange-symbol", symbol] : []),
           "--json",
-        ], scratch);
-        const backtest = JSON.parse(stdout).backtest;
+        ], scratch));
+        const backtest = (await replayOn(data, closed.length)).backtest;
         // Decision state per bar: a trade is held from the bar whose close opened it
         // (entryIndex) up to the bar before its exit. positions[i] is the position left
         // after the following bar, so an intrabar stop or target there would hide the
@@ -246,6 +247,39 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         for (const [openTime, dir] of differing.slice(-12)) {
           const after = ((await request(`/ops?kind=bot.status&symbol=${encodeURIComponent(symbol)}&fromMs=${openTime + step}&toMs=${openTime + 2 * step}&limit=5000`)).ops ?? []).sort((a, b) => a.atMs - b.atMs)[0]?.result;
           differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveDecision: liveReasonByBar.get(openTime) ?? null, liveStatus: after ? { running: after.running, halted: after.halted, haltReason: after.haltReason == null ? null : safeText(after.haltReason).slice(0, 120), error: after.error == null ? null : safeText(after.error).slice(0, 160) } : null });
+        }
+        // For the newest differing bars that carry the live decision, the latest-signal
+        // decision (the function the live bot calls) on the same history ending at that
+        // bar. It separates a backtest/signal disagreement from a live-only input or gate.
+        const replayEntryTimes = new Set(entries(replay).map(entry => entry.openTime));
+        const entryDiffering = differing.filter(([openTime]) => replayEntryTimes.has(iso(openTime))).slice(-5).map(([openTime, dir]) => differingBars.find(bar => bar.openTime === iso(openTime)) ?? (differingBars.push({ openTime: iso(openTime), replay: dir === UNKNOWN_SIDE ? null : dir, live: liveByBar.get(openTime), liveDecision: liveReasonByBar.get(openTime) ?? null, liveStatus: null }), differingBars[differingBars.length - 1]));
+        const withDecision = entryDiffering;
+        for (const bar of withDecision) {
+          const upTo = closed.filter(kline => iso(kline[0]) <= bar.openTime);
+          try {
+            if (upTo.length < 200 || iso(upTo[upTo.length - 1][0]) !== bar.openTime) throw Error("bar is not in the fetched history");
+            const cut = path.join(scratch, uuid + ".cut.csv");
+            await writeFile(cut, header + upTo.map(kline => kline.slice(0, 7).join(",")).join("\n") + "\n");
+            const number = value => typeof value === "number" && Number.isFinite(value) ? Number(value.toPrecision(4)) : null;
+            const decision = signal => ({ action: safeText(signal.action ?? "").slice(0, 60) || null, chosenDir: signal.chosenDir ?? null, positionSize: number(signal.positionSize), volatility: number(signal.volatility), confidence: number(signal.confidence) });
+            bar.signalAtBar = decision((await replayOn(cut, upTo.length)).backtest?.latestSignal ?? {});
+            // A size-floor hold: the same decision with the combo's size floor removed
+            // shows whether the floor alone vetoed the entry, and the size it vetoed.
+            if (/MIN_SIZE/.test(bar.signalAtBar.action ?? "")) {
+              const whatIf = async overrides => {
+                const variant = path.join(scratch, uuid + ".variant.json");
+                await writeFile(variant, JSON.stringify({ combos: [{ ...combo, params: { ...combo.params, minPositionSize: 0, ...overrides } }] }));
+                return decision((await replayOn(cut, upTo.length, variant)).backtest?.latestSignal ?? {});
+              };
+              bar.signalAtBarWithoutSizeFloor = await whatIf({});
+              bar.alsoWithoutFundingOi = await whatIf({ fundingOiAware: false });
+              bar.alsoWithoutRegimeSizing = await whatIf({ regimeTrendSizeMult: 1, regimeMrSizeMult: 1, regimeHighVolSizeMult: 1 });
+              const index = backtest.openTimes.findIndex(openTime => iso(openTime) === bar.openTime);
+              // The position left after the following bar: null when the trade was closed inside
+              // that bar, and lower than the entry size after a partial exit.
+              bar.replaySizeAfterBar = index >= 0 && Math.abs(backtest.positions[index]) > 0 ? number(Math.abs(backtest.positions[index])) : null;
+            }
+          } catch (error) { bar.signalAtBar = { error: safeError(error) }; }
         }
         const liveOrders = orders.slice().sort((a, b) => a.atMs - b.atMs).slice(-12).map(op => {
           const order = op.result?.event?.order ?? {};

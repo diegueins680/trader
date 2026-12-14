@@ -54,6 +54,8 @@ module Trader.SignalGates (
     signalPredictionSanityOk,
     signalRegimeEdgeOk,
     signalRunPostDirectionGates,
+    entrySizeForFloor,
+    confidenceEntryScale,
 ) where
 
 import qualified Data.Aeson as Aeson
@@ -700,6 +702,41 @@ signalMtfConsensusCheck enabled mtfDirs mtfMinAgree
          in if consensusOk
                 then (True, Nothing)
                 else (False, Just "MTF_CONSENSUS")
+
+{- | The entry size that is compared with a combo's minimum position size.
+
+The backtest engine sizes some methods from a unit base, while the live signal
+starts from a smaller method-specific base and adds live-only size factors. For
+those methods (@unitBase@) the floor is compared with the size the engine
+computes (@engineSize@: its own factors on a unit base), so the live bot takes
+exactly the entries the combo was scored on. Other methods compare the live
+scaled size itself. The result is clamped to @[0, maxSize]@ like the order
+size; a non-finite engine size compares as zero.
+-}
+entrySizeForFloor :: Bool -> Double -> Double -> Double -> Double
+entrySizeForFloor unitBase maxSize engineSize scaledSize
+    | unitBase = if finiteDouble engineSize then capped engineSize else 0
+    | otherwise = capped scaledSize
+  where
+    capped size = min maxSize (max 0 size)
+
+{- | The backtest engine's confidence scale for a new entry: 0 at or below the
+soft threshold, 1 at or above the hard threshold, linear between them. A hard
+threshold of zero or a missing score leaves the entry unscaled, as in the engine.
+-}
+confidenceEntryScale :: Double -> Double -> Maybe Double -> Double
+confidenceEntryScale soft0 hard0 mScore =
+    let hard = clamp01 hard0
+        soft = min (clamp01 soft0) hard
+        denom = max 1e-12 (hard - soft)
+     in if hard <= 0
+            then 1
+            else case mScore of
+                Nothing -> 1
+                Just score
+                    | score <= soft -> 0
+                    | score >= hard -> 1
+                    | otherwise -> clamp01 ((score - soft) / denom)
 
 signalRegimeEdgeOk :: Bool -> Double -> Maybe Double -> (Bool, Maybe String)
 signalRegimeEdgeOk enabled minEdge edgeForMethod

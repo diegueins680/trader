@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Trading/Live (backtest parity for technical-analysis methods): the live signal held entries the backtest took when the combo was scored. Two inputs differed. The minimum position size was compared with the order size after the candidate's own confidence and size multiplier had shrunk it, while the backtest engine compares the size computed from a unit base and its confidence entry scale; the live comparison now uses the engine's size, and the order keeps the smaller live size. The volatility-confidence gate read the candidate's confidence, while the engine reads the edge-based confidence of the prediction; the live gate now reads the same quantity. Found by the audit replay on a live `MIN_SIZE` hold (backtest size 16.5% of equity, live size 6.7%).
+
+- Ops/Hetzner audit: for the newest bars where the replay entered and the live bot did not, the replay now re-runs the live signal function on the same history ending at that bar (`signalAtBar`), and for a size-floor hold repeats it without the floor, without funding/open-interest sizing and without regime sizing, next to the position the backtest held after the following bar (`replaySizeAfterBar`).
+
 - Trading/Live: each persisted `bot.bar` operation now also records the bar's signal `action`, decision `outcome` and `reason`, so the Hetzner audit replay can name the live gate that held an entry the replay took.
 
 - Ops/Hetzner audit: the trading-box inspection now replays every pinned combo over the last 30 days with the server's own binary (live adoption path, closed public klines, no credentials in the child process) and compares it bar by bar with the positions the live bots recorded. The report lists bars compared and agreeing, entries on each side, the live bot's halt/error status after each differing bar and its order outcomes; a failed replay fails the audit.

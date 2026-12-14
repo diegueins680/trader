@@ -403,11 +403,13 @@ import Trader.SignalGates (
     PredictorLiveness (..),
     SignalGateConfig (..),
     SignalThresholdBoundary (..),
+    confidenceEntryScale,
     defaultSignalGateConfig,
     directionalityWeakBandConfirmed,
     directionalityWeakBandConfirmedWithConfig,
     directionalityWeakBandConfirmedWithPrediction,
     dynamicRangePct,
+    entrySizeForFloor,
     finiteDouble,
     mkSignalThresholdBoundary,
     normalizeSignalEntryEdge,
@@ -747,6 +749,7 @@ main = do
     testMarketDataFreshnessAndContinuationInvariant
     testSignalGateEntryEdgeSpikeCapRegression
     testSignalGateNonFiniteEvidenceFailsClosed
+    testEntrySizeForFloorUsesEngineBase
     testSignalGateNonFiniteConfigFailsClosed
     testSignalGateEntryEdgeSpikeAuditWarning
 
@@ -6047,6 +6050,38 @@ testSignalGateEntryEdgeSpikeCapRegression = do
 -- Non-finite evidence must not exploit audit-only or optional-cap paths to
 -- authorize an entry. This bounded grid covers NaN and both infinities at the
 -- edge, confidence, volatility, trend, and regime gate boundaries.
+testEntrySizeForFloorUsesEngineBase :: IO ()
+testEntrySizeForFloorUsesEngineBase = do
+    let near a b = abs (a - b) < 1e-12
+    assert
+        "a unit-base method compares the floor with the engine's size, not the smaller live size"
+        (near (entrySizeForFloor True 0.1666 0.165 0.066) 0.165)
+    assert
+        "live-only amplification does not raise the compared size"
+        (near (entrySizeForFloor True 0.2 0.1 0.2) 0.1)
+    assert
+        "the compared size is capped at the maximum position size"
+        (near (entrySizeForFloor True 0.1666 0.66 0.066) 0.1666)
+    assert
+        "other methods compare the live scaled size itself"
+        (near (entrySizeForFloor False 0.1666 0.165 0.066) 0.066)
+    assert
+        "a negative or non-finite size compares as zero"
+        ( entrySizeForFloor True 0.1666 (-0.1) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (0 / 0) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (1 / 0) 0.066 == 0
+            && entrySizeForFloor False 0.1666 0.165 (-0.1) == 0
+        )
+    assert
+        "the confidence entry scale is 0 at the soft threshold, 1 at the hard one and linear between"
+        ( confidenceEntryScale 0.2 0.6 (Just 0.2) == 0
+            && confidenceEntryScale 0.2 0.6 (Just 0.6) == 1
+            && near (confidenceEntryScale 0.2 0.6 (Just 0.4)) 0.5
+        )
+    assert
+        "no hard threshold or no score leaves the entry unscaled"
+        (confidenceEntryScale 0.2 0 (Just 0.1) == 1 && confidenceEntryScale 0.2 0.6 Nothing == 1)
+
 testSignalGateNonFiniteEvidenceFailsClosed :: IO ()
 testSignalGateNonFiniteEvidenceFailsClosed = do
     let nonFinite = [0 / 0, 1 / 0, negate (1 / 0)]
