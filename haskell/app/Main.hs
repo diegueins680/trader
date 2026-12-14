@@ -37384,8 +37384,11 @@ computeLatestSignal args lookback featureInputs mLstmCtx mKalmanCtx mMarketModel
                             (argLstmConfidenceHard args)
                             (taNext >>= lstmConfidenceScoreFromPred openThrBase currentPrice)
                     else 1
+            -- The engine's own size factors only: regime, pairs and funding/open-interest sizing
+            -- are live-only and must neither pass nor fail the engine's floor.
+            engineSize = engineEntryScale * volConfSizeMult * volScale * riskScale * snrScaleWeighted * kellyLiteScale
             sizeForFloor =
-                entrySizeForFloor (methodIsTechnicalAnalysis method) maxPositionSize baseSize engineEntryScale sizeAfterOverlaysChecked
+                entrySizeForFloor (methodIsTechnicalAnalysis method) maxPositionSize engineSize sizeAfterOverlaysChecked
             sizeFinal0 =
                 if (confidenceSizingEnabled || volConfGateEnabled) && sizeForFloor < argMinPositionSize args
                     then 0

@@ -6053,26 +6053,24 @@ testEntrySizeForFloorUsesEngineBase :: IO ()
 testEntrySizeForFloorUsesEngineBase = do
     let near a b = abs (a - b) < 1e-12
     assert
-        "a unit-base method compares the floor with the size before its own base shrank it"
-        (near (entrySizeForFloor True 0.1666 0.4 1 0.066) 0.165)
+        "a unit-base method compares the floor with the engine's size, not the smaller live size"
+        (near (entrySizeForFloor True 0.1666 0.165 0.066) 0.165)
     assert
-        "the compared size is still capped at the maximum position size"
-        (near (entrySizeForFloor True 0.1666 0.1 1 0.066) 0.1666)
+        "live-only amplification does not raise the compared size"
+        (near (entrySizeForFloor True 0.2 0.1 0.2) 0.1)
     assert
-        "other methods compare the scaled size itself and ignore the entry scale"
-        (near (entrySizeForFloor False 0.1666 0.4 0.5 0.066) 0.066)
+        "the compared size is capped at the maximum position size"
+        (near (entrySizeForFloor True 0.1666 0.66 0.066) 0.1666)
     assert
-        "a zero, full, non-finite or negative base leaves the scaled size unchanged"
-        (all (\base -> near (entrySizeForFloor True 0.1666 base 1 0.066) 0.066) [0, 1, -0.5, 1 / 0, 0 / 0])
+        "other methods compare the live scaled size itself"
+        (near (entrySizeForFloor False 0.1666 0.165 0.066) 0.066)
     assert
-        "a negative scaled size compares as zero"
-        (entrySizeForFloor True 0.1666 0.4 1 (-0.1) == 0 && entrySizeForFloor False 0.1666 0.4 1 (-0.1) == 0)
-    assert
-        "the engine's confidence entry scale applies before the floor: 0.18 / 0.6 * 0.5 = 0.15, under a 0.2 floor"
-        (near (entrySizeForFloor True 1 0.6 0.5 0.18) 0.15)
-    assert
-        "a non-finite entry scale compares as zero"
-        (entrySizeForFloor True 1 0.6 (0 / 0) 0.18 == 0)
+        "a negative or non-finite size compares as zero"
+        ( entrySizeForFloor True 0.1666 (-0.1) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (0 / 0) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (1 / 0) 0.066 == 0
+            && entrySizeForFloor False 0.1666 0.165 (-0.1) == 0
+        )
     assert
         "the confidence entry scale is 0 at the soft threshold, 1 at the hard one and linear between"
         ( confidenceEntryScale 0.2 0.6 (Just 0.2) == 0

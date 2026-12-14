@@ -706,22 +706,19 @@ signalMtfConsensusCheck enabled mtfDirs mtfMinAgree
 {- | The entry size that is compared with a combo's minimum position size.
 
 The backtest engine sizes some methods from a unit base, while the live signal
-starts from a smaller method-specific base (@baseSize@) that only shrinks the
-order. For those methods (@unitBase@) the floor is compared with the size the
-engine would have had, so the live bot takes the entries the combo was scored
-on. Other methods, and a base that is not a positive fraction, compare the
-scaled size itself. For a unit-base method the engine's confidence entry scale
-(@entryScale@, see 'confidenceEntryScale') is applied as the engine applies it.
-The result is clamped to @[0, maxSize]@ like the order size.
+starts from a smaller method-specific base and adds live-only size factors. For
+those methods (@unitBase@) the floor is compared with the size the engine
+computes (@engineSize@: its own factors on a unit base), so the live bot takes
+exactly the entries the combo was scored on. Other methods compare the live
+scaled size itself. The result is clamped to @[0, maxSize]@ like the order
+size; a non-finite engine size compares as zero.
 -}
-entrySizeForFloor :: Bool -> Double -> Double -> Double -> Double -> Double
-entrySizeForFloor unitBase maxSize baseSize entryScale scaledSize
-    | unitBase && finiteDouble baseSize && baseSize > 0 && baseSize < 1 = capped (scaledSize / baseSize * scale)
-    | unitBase = capped (scaledSize * scale)
+entrySizeForFloor :: Bool -> Double -> Double -> Double -> Double
+entrySizeForFloor unitBase maxSize engineSize scaledSize
+    | unitBase = if finiteDouble engineSize then capped engineSize else 0
     | otherwise = capped scaledSize
   where
     capped size = min maxSize (max 0 size)
-    scale = if finiteDouble entryScale then clamp01 entryScale else 0
 
 {- | The backtest engine's confidence scale for a new entry: 0 at or below the
 soft threshold, 1 at or above the hard threshold, linear between them. A hard
