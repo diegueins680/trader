@@ -198,11 +198,11 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const data = path.join(scratch, uuid + ".csv");
         await writeFile(data, "openTimeMs,open,high,low,close,volume,closeTimeMs\n" + closed.map(kline => kline.slice(0, 7).join(",")).join("\n") + "\n");
         const header = "openTimeMs,open,high,low,close,volume,closeTimeMs\n";
-        const replayOn = async (dataFile, barCount) => JSON.parse(await run([
+        const replayOn = async (dataFile, barCount, comboFile = file) => JSON.parse(await run([
           "+RTS", "-N2", "-M2g", "-RTS", "--data", dataFile, "--price-column", "close", "--high-column", "high", "--low-column", "low",
           ...(spot ? [] : ["--futures"]), "--interval", combo.params.interval, "--bars", String(barCount),
           "--backtest-ratio", String(Math.min(0.9, wanted / barCount)),
-          "--adopt-combo-file", file, "--adopt-combo-uuid", uuid, ...adoptionFlags,
+          "--adopt-combo-file", comboFile, "--adopt-combo-uuid", uuid, ...adoptionFlags,
           // Live bots take this setting from the environment; the CLI needs the flag and the symbol to map.
           ...(/^(true|1|yes|on)$/i.test(env.TRADER_CROSS_EXCHANGE_COINBASE ?? "") ? ["--cross-exchange-coinbase", "--cross-exchange-symbol", symbol] : []),
           "--json",
@@ -251,16 +251,23 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         // For the newest differing bars that carry the live decision, the latest-signal
         // decision (the function the live bot calls) on the same history ending at that
         // bar. It separates a backtest/signal disagreement from a live-only input or gate.
-        const withDecision = differingBars.filter(bar => bar.liveDecision).slice(-3);
+        const withDecision = differingBars.slice(-3);
         for (const bar of withDecision) {
           const upTo = closed.filter(kline => iso(kline[0]) <= bar.openTime);
           try {
             if (upTo.length < 200 || iso(upTo[upTo.length - 1][0]) !== bar.openTime) throw Error("bar is not in the fetched history");
             const cut = path.join(scratch, uuid + ".cut.csv");
             await writeFile(cut, header + upTo.map(kline => kline.slice(0, 7).join(",")).join("\n") + "\n");
-            const signal = (await replayOn(cut, upTo.length)).backtest?.latestSignal ?? {};
             const number = value => typeof value === "number" && Number.isFinite(value) ? Number(value.toPrecision(4)) : null;
-            bar.signalAtBar = { action: safeText(signal.action ?? "").slice(0, 60) || null, chosenDir: signal.chosenDir ?? null, positionSize: number(signal.positionSize), volatility: number(signal.volatility), confidence: number(signal.confidence) };
+            const decision = signal => ({ action: safeText(signal.action ?? "").slice(0, 60) || null, chosenDir: signal.chosenDir ?? null, positionSize: number(signal.positionSize), volatility: number(signal.volatility), confidence: number(signal.confidence) });
+            bar.signalAtBar = decision((await replayOn(cut, upTo.length)).backtest?.latestSignal ?? {});
+            // A size-floor hold: the same decision with the combo's size floor removed
+            // shows whether the floor alone vetoed the entry, and the size it vetoed.
+            if (/MIN_SIZE/.test(bar.signalAtBar.action ?? "")) {
+              const noFloor = path.join(scratch, uuid + ".nofloor.json");
+              await writeFile(noFloor, JSON.stringify({ combos: [{ ...combo, params: { ...combo.params, minPositionSize: 0 } }] }));
+              bar.signalAtBarWithoutSizeFloor = decision((await replayOn(cut, upTo.length, noFloor)).backtest?.latestSignal ?? {});
+            }
           } catch (error) { bar.signalAtBar = { error: safeError(error) }; }
         }
         const liveOrders = orders.slice().sort((a, b) => a.atMs - b.atMs).slice(-12).map(op => {
