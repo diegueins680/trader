@@ -266,9 +266,16 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
             // A size-floor hold: the same decision with the combo's size floor removed
             // shows whether the floor alone vetoed the entry, and the size it vetoed.
             if (/MIN_SIZE/.test(bar.signalAtBar.action ?? "")) {
-              const noFloor = path.join(scratch, uuid + ".nofloor.json");
-              await writeFile(noFloor, JSON.stringify({ combos: [{ ...combo, params: { ...combo.params, minPositionSize: 0 } }] }));
-              bar.signalAtBarWithoutSizeFloor = decision((await replayOn(cut, upTo.length, noFloor)).backtest?.latestSignal ?? {});
+              const whatIf = async overrides => {
+                const variant = path.join(scratch, uuid + ".variant.json");
+                await writeFile(variant, JSON.stringify({ combos: [{ ...combo, params: { ...combo.params, minPositionSize: 0, ...overrides } }] }));
+                return decision((await replayOn(cut, upTo.length, variant)).backtest?.latestSignal ?? {});
+              };
+              bar.signalAtBarWithoutSizeFloor = await whatIf({});
+              bar.alsoWithoutFundingOi = await whatIf({ fundingOiAware: false });
+              bar.alsoWithoutRegimeSizing = await whatIf({ regimeTrendSizeMult: 1, regimeMrSizeMult: 1, regimeHighVolSizeMult: 1 });
+              const index = backtest.openTimes.findIndex(openTime => iso(openTime) === bar.openTime);
+              bar.replaySize = index >= 0 && typeof backtest.positions[index] === "number" ? number(Math.abs(backtest.positions[index])) : null;
             }
           } catch (error) { bar.signalAtBar = { error: safeError(error) }; }
         }
