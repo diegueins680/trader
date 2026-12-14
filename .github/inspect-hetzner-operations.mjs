@@ -233,7 +233,7 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
         const live = [...liveByBar.entries()].sort((a, b) => a[0] - b[0]);
         const compared = replay.filter(([openTime]) => liveByBar.has(openTime));
         const differing = compared.filter(([openTime, dir]) => !same(dir, liveByBar.get(openTime)));
-        const orders = await opsInWindow("bot.order", symbol, 5 * 86400000);
+        const orders = (await opsInWindow("bot.order", symbol, 5 * 86400000)).filter(op => op.comboUuid === uuid && op.result?.interval === combo.params.interval);
         // What the live bot reported right after each differing bar closed (halt, error),
         // and the outcome of its order attempts: outcome fields only.
         const differingBars = [];
