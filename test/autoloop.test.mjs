@@ -1930,7 +1930,10 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(main, /topCombosSyncCanSkip settled fingerprint/);
   assert.match(main, /let runPass = withLoggedTopCombosBuildGate "sync" topCombosStore/);
   assert.match(main, /withTopCombosBuildGateObserved store observe \(action attemptId\)/);
-  assert.match(main, /Nothing -> withLoggedTopCombosBuildGate "response" topCombosStore \$ \\_ -> do/);
+  assert.match(main, /Nothing ->\s+(?:--[^\n]*\s+)*withLoggedTopCombosBuildGate "response" topCombosStore \$ \\_ -> do/);
+  // A stale body never bypasses the gate: its rebuild is single-flight and waits for the gate too.
+  assert.match(main, /claimed <- claimTopCombosResponseRefresh topCombosStore/);
+  assert.match(main, /withLoggedTopCombosBuildGate "response-refresh" topCombosStore \$ \\_ -> do/);
   const comboStore = await fs.readFile(new URL("../haskell/app/Trader/TopCombosStore.hs", import.meta.url), "utf8");
   assert.match(comboStore, /withTopCombosBuildGateObserved store observe action = mask \$ \\restore -> do[\s\S]*?withTopCombosBuildGate\s+store\s+\(/);
   assert.match(comboStore, /withTopCombosBuildGate store action = withMVar \(tcsBuildGate store\) \(const action\)/);
