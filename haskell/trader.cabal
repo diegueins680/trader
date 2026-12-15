@@ -72,6 +72,7 @@ executable trader-hs
                      , Trader.Optimizer.Random
                      , Trader.OrderExecution
                      , Trader.Ops.ComboParameters
+                     , Trader.Ops.ComboRowContent
                      , Trader.Ops.Migrations
                      , Trader.Ops.GraduationTrace
                      , Trader.Optimizer.Json
@@ -299,6 +300,7 @@ test-suite trader-tests
   main-is:             TestMain.hs
   other-modules:       Trader.Binance
                      , Trader.Ops.ComboParameters
+                     , Trader.Ops.ComboRowContent
                      , Trader.Ops.Migrations
                      , Trader.Ops.GraduationTrace
                      , Trader.Test.OpsMigrations
@@ -406,6 +408,8 @@ test-suite trader-tests
                      , Trader.Split
                      , Trader.Symbol
                      , Trader.Test.AutoStartBackoff
+                     , Trader.Test.ComboRowContent
+                     , Trader.Test.OptimizerJson
                      , Trader.Test.BinanceProbe
                      , Trader.Test.Cors
                      , Trader.Test.FormalVerification

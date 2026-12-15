@@ -7,6 +7,8 @@ module Trader.TopCombosStore (
     topCombosSyncCanSkip,
     topCombosSyncFingerprintComplete,
     withTopCombosBuildGate,
+    claimTopCombosResponseRefresh,
+    releaseTopCombosResponseRefresh,
     TopCombosBuildGateEvent (..),
     withTopCombosBuildGateObserved,
     writeTopCombosBuildGateEvent,
@@ -92,6 +94,7 @@ import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (SomeException, bracket, finally, mask, throwIO)
 import Control.Monad (when)
+import Crypto.Hash (Digest, SHA256, hash)
 import Data.Aeson (object, toJSON, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AK
@@ -99,10 +102,11 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Aeson.Types as AT
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isSpace)
 import qualified Data.HashMap.Strict as HM
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import Data.List (dropWhileEnd, foldl', intercalate, isInfixOf, isPrefixOf, sortBy, sortOn)
 import qualified Data.Map.Strict as M
@@ -162,6 +166,8 @@ data TopCombosStore = TopCombosStore
     -- ^ Serializes full leaderboard decodes and merges (see 'withTopCombosBuildGate').
     , tcsResponseCache :: !(IORef (Maybe (String, BS.ByteString)))
     -- ^ Last encoded @/optimizer/combos@ body with the fingerprint it was built for.
+    , tcsResponseRefreshing :: !(IORef Bool)
+    -- ^ True while a background rebuild of 'tcsResponseCache' is queued or running.
     }
 
 data TopCombosMergeStats = TopCombosMergeStats
@@ -176,7 +182,27 @@ newTopCombosStore path historyDir = do
     lock <- newMVar ()
     gate <- newMVar ()
     cache <- newIORef Nothing
-    pure TopCombosStore{tcsPath = path, tcsHistoryDir = historyDir, tcsLock = lock, tcsBuildGate = gate, tcsResponseCache = cache}
+    refreshing <- newIORef False
+    pure
+        TopCombosStore
+            { tcsPath = path
+            , tcsHistoryDir = historyDir
+            , tcsLock = lock
+            , tcsBuildGate = gate
+            , tcsResponseCache = cache
+            , tcsResponseRefreshing = refreshing
+            }
+
+{- | Claim the single background refresh slot of the response cache. True means the
+caller owns it and must release it with 'releaseTopCombosResponseRefresh'; False means
+a refresh is already queued or running, so the caller starts none.
+-}
+claimTopCombosResponseRefresh :: TopCombosStore -> IO Bool
+claimTopCombosResponseRefresh store =
+    atomicModifyIORef' (tcsResponseRefreshing store) (\busy -> (True, not busy))
+
+releaseTopCombosResponseRefresh :: TopCombosStore -> IO ()
+releaseTopCombosResponseRefresh store = atomicWriteIORef (tcsResponseRefreshing store) False
 
 {- | Run one full leaderboard decode-and-merge at a time. Each is a multi-gigabyte
 transient, and two overlapping ones (a sync pass plus a request, or two browser tabs)
@@ -460,7 +486,10 @@ writeTopCombosValue path val = do
             case tempResult of
                 Left e -> pure (Left ("Failed to create temp top combos file: " ++ show e))
                 Right (tmpPath, handle) -> do
-                    writeResult <- trySync (BL.hPut handle (encodePretty filteredVal <> "\n")) :: IO (Either SomeException ())
+                    -- Compact, not pretty: readers parse JSON either way, object keys keep their
+                    -- sorted order, and the pretty form took several times longer to write and
+                    -- made every replica read and upload larger.
+                    writeResult <- trySync (BL.hPut handle (Aeson.encode filteredVal <> "\n")) :: IO (Either SomeException ())
                     closeResult <- trySync (hClose handle) :: IO (Either SomeException ())
                     case writeResult of
                         Left e -> do
@@ -2045,12 +2074,30 @@ comboDropTombstoneMap val =
                 pure (M.insertWith max key droppedAt acc)
             _ -> acc
 
+{- | Read a stored tombstone key. Keys are stored as a digest of the identity; a legacy
+key, the full pretty-printed identity, is digested here so both forms match.
+-}
 comboIdentityKeyFromJson :: Aeson.Value -> Maybe BS.ByteString
 comboIdentityKeyFromJson raw =
     case raw of
         Aeson.String txt
-            | not (T.null txt) -> Just (TE.encodeUtf8 txt)
+            | T.null txt -> Nothing
+            | otherwise ->
+                let bytes = TE.encodeUtf8 txt
+                 in Just (if comboDropDigestPrefix `BS.isPrefixOf` bytes then bytes else comboDropIdentityDigest bytes)
         _ -> Nothing
+
+{- | Tombstones only need identity equality, and each full identity is a pretty-printed
+parameter set of about 12 kB. With tens of thousands of tombstones that text was most of
+the leaderboard, decoded, merged, compared and written on every sync pass, so a SHA-256
+digest of the same bytes stands in for it.
+-}
+comboDropIdentityDigest :: BS.ByteString -> BS.ByteString
+comboDropIdentityDigest identity =
+    comboDropDigestPrefix <> BC.pack (show (hash identity :: Digest SHA256))
+
+comboDropDigestPrefix :: BS.ByteString
+comboDropDigestPrefix = "sha256:"
 
 comboIdentityKeyToJson :: BS.ByteString -> Aeson.Value
 comboIdentityKeyToJson = Aeson.String . TE.decodeUtf8
@@ -2098,9 +2145,10 @@ comboDropIdentityKeys :: Aeson.Value -> [BS.ByteString]
 comboDropIdentityKeys comboVal =
     Set.toList $
         Set.fromList $
-            Data.Maybe.mapMaybe
-                ($ comboVal)
-                [comboDropIdentityKey, legacyComboDropIdentityKey]
+            map comboDropIdentityDigest $
+                Data.Maybe.mapMaybe
+                    ($ comboVal)
+                    [comboDropIdentityKey, legacyComboDropIdentityKey]
 
 comboWithoutSourceField :: Aeson.Value -> Aeson.Value
 comboWithoutSourceField val =

@@ -457,6 +457,7 @@ import Trader.Test.AsyncSafe (asyncSafeSuite)
 import Trader.Test.AutoStartBackoff (autoStartBackoffSuite)
 import Trader.Test.BacktestGate (backtestGateSuite)
 import Trader.Test.BinanceProbe (binanceProbeSuite)
+import Trader.Test.ComboRowContent (comboRowContentSuite)
 import Trader.Test.Cors (corsSuite)
 import Trader.Test.DrainPool (drainPoolSuite)
 import Trader.Test.FormalVerification (formalVerificationSuite)
@@ -466,6 +467,7 @@ import Trader.Test.ManualTradeOwnership (manualTradeOwnershipSuite)
 import Trader.Test.MarketRisk (marketRiskSuite)
 import Trader.Test.NeuralGovernorRollout (neuralGovernorRolloutSuite)
 import Trader.Test.OnlineNeural (runOnlineNeuralTests)
+import Trader.Test.OptimizerJson (optimizerJsonSuite)
 import Trader.Test.OrderNumeric (orderNumericSuite)
 import Trader.Test.QuantityRounding (quantityRoundingSuite)
 import Trader.Test.Readiness (readinessSuite)
@@ -969,6 +971,8 @@ main = do
     runSuite "neuralGovernorRollout" neuralGovernorRolloutSuite
     runSuite "binanceProbe" binanceProbeSuite
     runSuite "autoStartBackoff" autoStartBackoffSuite
+    runSuite "comboRowContent" comboRowContentSuite
+    runSuite "optimizerJson" optimizerJsonSuite
     runSuite "revenue" revenueSuite
 
 runSuite :: String -> [(String, IO ())] -> IO ()
