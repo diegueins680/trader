@@ -1993,6 +1993,7 @@ test("production research scopes can satisfy the portfolio evidence floor", asyn
   assert.match(flyResearch, /TRADER_OPTIMIZER_METHOD_WEIGHT_01 = "3"/);
   assert.match(flyResearch, /TRADER_OPTIMIZER_METHOD_WEIGHT_TA_REGIME_SWITCH = "3"/);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_LOOKBACK_WINDOWS=1100d/);
+  assert.match(hetznerResearch, /^TRADER_TOP_COMBOS_SYNC_EVERY_SEC=900$/m);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_LOOKBACK_HEADROOM_POINTS=64/);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_INTERVALS=6h/);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_TRIALS=4/);

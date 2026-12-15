@@ -7,7 +7,7 @@
     "haskell/app/Trader/App/BacktestGate.hs": "b5a29c188b465fb6a1d7b94b53d958369405045733f45ce430a8a013496bade0",
     "haskell/app/Main.hs": "a51983343ae72865d7c41a6556f71312809fe33149bf40940a67a201448d850c",
     "haskell/trader.cabal": "ac99fae201b6b9128d26b702239ea54df01deafa38d87505c36272e75721a99d",
-    "haskell/test/TestMain.hs": "bf6196a099b0e9bf0dbfa9fc51848a432773a71e1903da8cf9fce2f5f0550402",
+    "haskell/test/TestMain.hs": "38733c4203c53372fc795464cf9434ab7eb264a48253db7634e722466d097b14",
     "haskell/test/Trader/Test/DrainPool.hs": "80c310115e97a338062f02bb0176e85c100b79a33d886653f78bddd7a4186430",
     "scripts/formal/drain_pool.py": "62b678273412f6b694b5bf6781619d951b228d2119fd2023ad8088e0a363bb46",
     "formal/research/DrainPool.hs": "6cfc98bba07d89093360b1d0df08532201105c650dd802ce070fc5599d4a13e4",
