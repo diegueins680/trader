@@ -8550,6 +8550,19 @@ testLegacyTombstoneKeysStillDropCombos = do
     assert "a legacy tombstone drops a combo whose identity normalizing changes" (survivors 5000 unnormalizedCombo == 0)
     assert "an older legacy tombstone keeps the normalized combo" (survivors 3000 normalizedCombo == 1)
     assert "an older legacy tombstone keeps the unnormalized combo" (survivors 3000 unnormalizedCombo == 1)
+    -- A row with no freshness of its own gets the payload's generatedAtMs as its creation
+    -- stamp when merged; its own payload's tombstone must still drop it.
+    let unstamped = freshnessComboForTest 0.2 Nothing Nothing
+        unstampedPayload =
+            Aeson.object
+                [ "combos" .= [unstamped]
+                , "generatedAtMs" .= (9000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey unstamped, "droppedAtMs" .= (5000 :: Int64)]]
+                ]
+    assert
+        "a tombstone drops its payload's unstamped row even though the payload is newer"
+        (topCombosCount (mergeTopCombosPayloads 10 10000 [unstampedPayload]) == 0)
 
 -- Identity keys are the pretty-encoded bytes, so 48 and 48.0 are different identities
 -- even though aeson calls the values equal; sharing keys across rows must not merge them.

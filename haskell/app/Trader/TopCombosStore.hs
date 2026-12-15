@@ -534,12 +534,13 @@ sanitizeTopCombosValue = sanitizeTopCombosValueWithRetention Set.empty
 sanitizeTopCombosValueWithRetention :: Set.Set T.Text -> Aeson.Value -> (Aeson.Value, Int)
 sanitizeTopCombosValueWithRetention = sanitizeTopCombosValueWith False
 
-{- | Sanitize with the tombstone check of every row that sanitizing leaves unchanged
-deferred to the caller. Only a merge may use this: it checks every surviving row
-against the union of all payloads' tombstones, which holds each of this payload's
-tombstones at the same or a later drop time, so for an unchanged row (same identity)
-its check here would add nothing. A row sanitizing changes is still checked here,
-under its incoming identity.
+{- | Sanitize with the tombstone check of every row that sanitizing leaves unchanged and
+that carries its own freshness deferred to the caller. Only a merge may use this: it
+checks every surviving row against the union of all payloads' tombstones, which holds
+each of this payload's tombstones at the same or a later drop time, so for such a row
+(same identity, same freshness) its check here would add nothing. Extraction fills a
+missing creation stamp from the payload's @generatedAtMs@, so a row without its own
+freshness is still checked here, as is a row sanitizing changes.
 -}
 sanitizeTopCombosValueForMerge :: Set.Set T.Text -> Aeson.Value -> Aeson.Value
 sanitizeTopCombosValueForMerge retained = fst . sanitizeTopCombosValueWith True retained
@@ -555,9 +556,8 @@ sanitizeTopCombosValueWith deferUnchangedTombstones retained val =
                         (kept, changed) = foldl' apply ([], 0) combosList
                         apply (acc, count) comboVal =
                             let (comboVal', updated) = sanitizeComboValue comboVal
-                                tombstoned =
-                                    (not deferUnchangedTombstones || updated)
-                                        && comboDroppedByTombstones dropTombstones comboVal
+                                deferred = deferUnchangedTombstones && not updated && isJust (comboBacktestFreshnessMs comboVal)
+                                tombstoned = not deferred && comboDroppedByTombstones dropTombstones comboVal
                              in if tombstoned || comboExcludedBeforeMerge retained comboVal
                                     then (acc, count + 1)
                                     else (comboVal' : acc, count + if updated then 1 else 0)
