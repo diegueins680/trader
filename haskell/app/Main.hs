@@ -23225,10 +23225,14 @@ handleOptimizerCombos buildInfo mOps mStateSyncTarget projectRoot topCombosStore
     let ifNoneMatch = BS.unpack <$> lookupHeaderNormalized "If-None-Match" (Wai.requestHeaders req)
         etagHeaders = maybe [] (\tag -> [("ETag", BS.pack tag)]) mEtag
     let serveCached body = respond (jsonBytesWithHeaders status200 etagHeaders body)
-        -- A body built for other inputs is served under its own tag and marked stale.
-        cachedHeaders tag
-            | Just tag == mEtag = etagHeaders
-            | otherwise = [("ETag", BS.pack tag), ("X-Top-Combos-Stale", "1")]
+        -- A body built for other inputs is served under its own tag and marked stale. When
+        -- the inputs cannot be fingerprinted no validator is sent, so no 304 can follow.
+        cachedHeaders tag =
+            case mEtag of
+                Just current | current == tag -> etagHeaders
+                Just _ -> [("ETag", BS.pack tag), staleHeader]
+                Nothing -> [staleHeader]
+        staleHeader = ("X-Top-Combos-Stale", "1")
     cached <- readIORef (tcsResponseCache topCombosStore)
     case (mEtag, ifNoneMatch) of
         (Just tag, Just given) | etagMatches given tag -> respond (Wai.responseLBS status304 (etagHeaders ++ noCacheHeaders) BL.empty)
@@ -23241,7 +23245,9 @@ handleOptimizerCombos buildInfo mOps mStateSyncTarget projectRoot topCombosStore
                 startOptimizerCombosRefresh buildInfo mOps mStateSyncTarget projectRoot topCombosStore optimizerTmp
                 let staleHeaders = cachedHeaders staleTag
                 case ifNoneMatch of
-                    Just given | etagMatches given staleTag -> respond (Wai.responseLBS status304 (staleHeaders ++ noCacheHeaders) BL.empty)
+                    Just given
+                        | isJust mEtag && etagMatches given staleTag ->
+                            respond (Wai.responseLBS status304 (staleHeaders ++ noCacheHeaders) BL.empty)
                     _ -> respond (jsonBytesWithHeaders status200 staleHeaders staleBody)
             Nothing ->
                 -- Nothing built yet (first request after a start): build now, at most one at a
