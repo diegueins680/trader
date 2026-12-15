@@ -7,7 +7,9 @@ module Trader.Test.ComboRowContent (
 import Control.Monad (unless)
 import qualified Data.Aeson as Aeson
 
-import Trader.Ops.ComboRowContent (ComboRowContent (..), comboRowAfterUpsert, comboRowUpsertIsNoop)
+import qualified Data.Map.Strict as M
+
+import Trader.Ops.ComboRowContent (ComboRowContent (..), comboRowAfterUpsert, comboRowUpsertIsNoop, comboRowsToWrite)
 
 comboRowContentSuite :: [(String, IO ())]
 comboRowContentSuite =
@@ -21,6 +23,9 @@ comboRowContentSuite =
     , ("the stored creation stamp is kept", testCreationStampKept)
     , ("a missing stored creation stamp is filled", testCreationStampFilled)
     , ("a NaN column is always rewritten", testNaNRewritten)
+    , ("only changed and unknown rows are written", testRowsToWriteFilters)
+    , ("a repeated id keeps the export's last write", testRowsToWriteLastWrite)
+    , ("a repeated identical id is written once", testRowsToWriteRepeatOnce)
     ]
 
 expectTrue :: String -> Bool -> IO ()
@@ -98,3 +103,28 @@ testNaNRewritten :: IO ()
 testNaNRewritten =
     let row = baseRow{crcScore = Just (0 / 0)}
      in expectTrue "NaN" (not (comboRowUpsertIsNoop row row))
+
+rowB :: ComboRowContent
+rowB = baseRow{crcFinalEquity = Just 2.0}
+
+keys :: [(Int, ComboRowContent, ())] -> [(Int, Maybe Double)]
+keys = map (\(k, row, _) -> (k, crcFinalEquity row))
+
+testRowsToWriteFilters :: IO ()
+testRowsToWriteFilters =
+    expectTrue
+        "unchanged row 1 skipped, changed row 2 and unknown row 3 written"
+        (keys (comboRowsToWrite (M.fromList [(1, baseRow), (2, baseRow)]) [(1, baseRow, ()), (2, rowB, ()), (3, baseRow, ())]) == [(2, Just 2.0), (3, Just 1.25)])
+
+-- Stored A, export B then A: both writes are needed, or B would be left in the row.
+testRowsToWriteLastWrite :: IO ()
+testRowsToWriteLastWrite =
+    expectTrue
+        "B then A over stored A"
+        (keys (comboRowsToWrite (M.fromList [(1, baseRow)]) [(1, rowB, ()), (1, baseRow, ())]) == [(1, Just 2.0), (1, Just 1.25)])
+
+testRowsToWriteRepeatOnce :: IO ()
+testRowsToWriteRepeatOnce =
+    expectTrue
+        "B twice over stored A"
+        (keys (comboRowsToWrite (M.fromList [(1, baseRow)]) [(1, rowB, ()), (1, rowB, ())]) == [(1, Just 2.0)])

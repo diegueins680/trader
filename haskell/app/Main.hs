@@ -449,7 +449,7 @@ import Trader.NeuralGovernor (
  )
 import Trader.Normalization (NormState, NormType (..), fitNorm, forwardSeries, inverseNorm, inverseSeries, parseNormType)
 import Trader.Ops.ComboParameters (persistComboReplicas)
-import Trader.Ops.ComboRowContent (ComboRowContent (..), comboRowUpsertIsNoop)
+import Trader.Ops.ComboRowContent (ComboRowContent (..), comboRowsToWrite)
 import Trader.Ops.GraduationTrace (GraduationPhase (..), withLoggedGraduationConnection, withLoggedGraduationPhase)
 import Trader.Ops.Migrations (ensureOpsDbSchema, topCombosDbFingerprintQuery)
 import Trader.Optimization (TuneConfig (..), TuneObjective (..), TuneStats (..), defaultMaxThresholdCandidates, optimizeOperationsWithHLWith, parseTuneObjective, sweepThresholdWithHLWith, tuneObjectiveCode)
@@ -21874,11 +21874,7 @@ persistTopCombosToDbBulk conn export =
         -- rows the upsert would actually change are written; the comparison runs inside
         -- this transaction against the rows as stored, so other writers are respected.
         stored <- fetchStoredComboRowContents conn [comboUuid | (comboUuid, _, _) <- contents]
-        let changed =
-                [ entry
-                | entry@(comboUuid, row, _) <- contents
-                , not (maybe False (`comboRowUpsertIsNoop` row) (M.lookup comboUuid stored))
-                ]
+        let changed = comboRowsToWrite stored contents
         opCountMap <- fetchTopComboOperationCountsByUuid conn [comboUuid | (comboUuid, _, _) <- changed]
         let replica (comboUuid, row, params) =
                 ( comboUuid

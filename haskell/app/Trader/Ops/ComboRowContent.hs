@@ -8,6 +8,7 @@ module Trader.Ops.ComboRowContent (
     ComboRowContent (..),
     comboRowAfterUpsert,
     comboRowUpsertIsNoop,
+    comboRowsToWrite,
 ) where
 
 import Control.Applicative ((<|>))
@@ -16,6 +17,8 @@ import qualified Data.Aeson.Key as AK
 import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Aeson.Types as AT
 import Data.Int (Int64)
+import Data.List (mapAccumL)
+import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 
@@ -72,6 +75,20 @@ payload-derived columns. NaN never equals itself, so a row holding one is rewrit
 -}
 comboRowUpsertIsNoop :: ComboRowContent -> ComboRowContent -> Bool
 comboRowUpsertIsNoop old new = comboRowAfterUpsert old new == old
+
+{- | The entries of an export that would change a row, in input order. Each entry is
+compared with the row as the entries before it leave it, starting from the stored rows,
+so a repeated id keeps the export's last-write result.
+-}
+comboRowsToWrite :: (Ord k) => M.Map k ComboRowContent -> [(k, ComboRowContent, a)] -> [(k, ComboRowContent, a)]
+comboRowsToWrite stored entries = concat (snd (mapAccumL step stored entries))
+  where
+    step rows entry@(key, row, _) =
+        case M.lookup key rows of
+            Just current
+                | comboRowUpsertIsNoop current row -> (rows, [])
+                | otherwise -> (M.insert key (comboRowAfterUpsert current row) rows, [entry])
+            Nothing -> (M.insert key row rows, [entry])
 
 liveKey :: AK.Key
 liveKey = AK.fromString "live"
