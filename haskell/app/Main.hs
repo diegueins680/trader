@@ -449,6 +449,7 @@ import Trader.NeuralGovernor (
  )
 import Trader.Normalization (NormState, NormType (..), fitNorm, forwardSeries, inverseNorm, inverseSeries, parseNormType)
 import Trader.Ops.ComboParameters (persistComboReplicas)
+import Trader.Ops.ComboRowContent (ComboRowContent (..), comboRowUpsertIsNoop)
 import Trader.Ops.GraduationTrace (GraduationPhase (..), withLoggedGraduationConnection, withLoggedGraduationPhase)
 import Trader.Ops.Migrations (ensureOpsDbSchema, topCombosDbFingerprintQuery)
 import Trader.Optimization (TuneConfig (..), TuneObjective (..), TuneStats (..), defaultMaxThresholdCandidates, optimizeOperationsWithHLWith, parseTuneObjective, sweepThresholdWithHLWith, tuneObjectiveCode)
@@ -619,6 +620,7 @@ import Trader.TopCombosStore (
     applyComboUpdatesWithStatsWithPolicy,
     batchCombosForBacktestRefresh,
     blendedAnnualizedReturn,
+    claimTopCombosResponseRefresh,
     comboBacktestFreshEnoughForMaxAge,
     comboIdentityKey,
     comboLiveStats,
@@ -639,6 +641,7 @@ import Trader.TopCombosStore (
     prepareTopCombosPayloadComparison,
     readTopCombosValueLocal,
     recalculateComboPerformanceFromOperation,
+    releaseTopCombosResponseRefresh,
     resolveComboSymbol,
     sanitizeComboSymbolForPlatform,
     sanitizeTopCombosValueWithRetention,
@@ -2339,6 +2342,9 @@ data TopCombosSyncPlan = TopCombosSyncPlan
     , tcspRepairDb :: !Bool
     , tcspRemoteTargets :: ![String]
     , tcspComboCount :: !Int
+    , tcspDbPayload :: !(Maybe Aeson.Value)
+    -- ^ The local leaderboard as this pass left it, for the database repair, so the
+    -- repair does not decode the file again.
     }
 
 defaultTopCombosSyncEverySec :: Int
@@ -2658,12 +2664,20 @@ topCombosSyncLoop mOps mStateSyncTarget topCombosStore = do
                                                         , tcspRepairDb = repairDb
                                                         , tcspRemoteTargets = remoteTargetsReady
                                                         , tcspComboCount = topCombosComboCount merged
+                                                        , tcspDbPayload =
+                                                            if not repairDb
+                                                                then Nothing
+                                                                else if localNeedsWrite then Just merged else tcrfPayload localFetch
                                                         }
                                                 )
                     case plan of
                         Nothing -> pure ()
-                        Just TopCombosSyncPlan{tcspRepairLocal = repairLocal, tcspRepairDb = repairDb, tcspRemoteTargets = remoteTargets, tcspComboCount = comboCount} -> do
-                            when repairDb (runPhase SyncWriteDb (persistTopCombosDbMaybe mOps topCombosStore))
+                        Just TopCombosSyncPlan{tcspRepairLocal = repairLocal, tcspRepairDb = repairDb, tcspRemoteTargets = remoteTargets, tcspComboCount = comboCount, tcspDbPayload = dbPayload} -> do
+                            when repairDb $
+                                runPhase SyncWriteDb $
+                                    case dbPayload of
+                                        Just payload -> persistTopCombosValueDbMaybe mOps retainedUuids payload
+                                        Nothing -> persistTopCombosDbMaybe mOps topCombosStore
                             remotePersisted <- runPhase SyncWriteRemote (persistTopCombosTargets remoteTargets mStateSyncTarget topJsonPath)
                             let repairedTargets =
                                     concat
@@ -21615,6 +21629,16 @@ persistTopCombosDbMaybe mOps store = do
     exportOrErr <- withTopCombosLock store (readTopCombosExport store)
     persistTopCombosExportMaybe mOps exportOrErr
 
+{- | Persist a leaderboard payload already in memory, read exactly as
+'readTopCombosExport' reads the local file.
+-}
+persistTopCombosValueDbMaybe :: Maybe OpsStore -> Set.Set T.Text -> Aeson.Value -> IO ()
+persistTopCombosValueDbMaybe mOps retainedUuids payload =
+    persistTopCombosExportMaybe mOps $
+        case Aeson.fromJSON (normalizeTopCombosPayloadWithRetention retainedUuids payload) of
+            Aeson.Error err -> Left ("Failed to parse top combos JSON: " ++ err)
+            Aeson.Success out -> Right out
+
 persistTopCombosDbMaybeUnlocked :: Maybe OpsStore -> TopCombosStore -> IO ()
 persistTopCombosDbMaybeUnlocked mOps store =
     readTopCombosExport store >>= persistTopCombosExportMaybe mOps
@@ -21645,14 +21669,9 @@ persistTopCombosExportMaybe mOps exportOrErr =
                                 Nothing
                                 Nothing
 
-fetchTopComboOperationCounts :: Connection -> [TopCombo] -> IO (M.Map UUID.UUID Int)
-fetchTopComboOperationCounts conn combos =
-    let comboUuids =
-            dedupeStable
-                [ comboUuid
-                | combo <- combos
-                , Just comboUuid <- [uuidFromText (topComboUuid combo)]
-                ]
+fetchTopComboOperationCountsByUuid :: Connection -> [UUID.UUID] -> IO (M.Map UUID.UUID Int)
+fetchTopComboOperationCountsByUuid conn comboUuidsRaw =
+    let comboUuids = dedupeStable comboUuidsRaw
      in if null comboUuids
             then pure M.empty
             else do
@@ -21811,18 +21830,10 @@ persistTopCombosToDbBulk conn export =
     withTransaction conn $ do
         strategyRows <- query_ conn "SELECT id, code FROM strategies" :: IO [(Int, Text)]
         let strategyMap = HM.fromList [(code, sid) | (sid, code) <- strategyRows]
-        opCountMap <- fetchTopComboOperationCounts conn (tceCombos export)
         now <- getTimestampMs
-        let replica combo = do
+        let content combo = do
                 comboUuid <- uuidFromText (topComboUuid combo)
-                let mStrategyId = HM.lookup (strategyCodeFromMethod (topComboParamString "method" combo)) strategyMap
-                    mSymbol = T.pack <$> topComboSymbol combo
-                    mInterval = T.pack <$> topComboParamString "interval" combo
-                    mObjective = T.pack <$> tcObjectiveLabel combo
-                    mSource = T.pack <$> normalizedTopComboSource (tcSource combo)
-                    mAnnualized = topComboMetricDouble "annualizedReturn" combo
-                    paramsJson = encodeJsonTextMaybe (Just (Aeson.Object (tcParams combo)))
-                    metricsWithFreshness =
+                let metricsWithFreshness =
                         maybe
                             id
                             (KM.insert (AK.fromString "backtestRefreshedAtMs") . toJSON)
@@ -21838,35 +21849,60 @@ persistTopCombosToDbBulk conn export =
                             metricsWithFreshness
                             (\evidence -> KM.insert (AK.fromString "portfolioEvidence") (toJSON evidence) metricsWithFreshness)
                             (tcPortfolioEvidence combo)
-                    metricsJson =
-                        if KM.null metricsObj
-                            then Nothing
-                            else encodeJsonTextMaybe (Just (Aeson.Object metricsObj))
-                    opCount = fromMaybe 0 (M.lookup comboUuid opCountMap)
-                    createdAtMs = tcCreatedAtMs combo
                 pure
                     ( comboUuid
-                    ,
-                        ( comboUuid
-                        , mStrategyId
-                        , mSymbol
-                        , mInterval
-                        , mObjective
-                        , mSource
-                        , tcFinalEquity combo
-                        , mAnnualized
-                        , tcScore combo
-                        , tcOpenThreshold combo
-                        , tcCloseThreshold combo
-                        , paramsJson
-                        , metricsJson
-                        , opCount
-                        , createdAtMs
-                        , now
-                        )
-                    , mStrategyId
+                    , ComboRowContent
+                        { crcStrategyId = HM.lookup (strategyCodeFromMethod (topComboParamString "method" combo)) strategyMap
+                        , crcSymbol = T.pack <$> topComboSymbol combo
+                        , crcInterval = T.pack <$> topComboParamString "interval" combo
+                        , crcObjective = T.pack <$> tcObjectiveLabel combo
+                        , crcSource = T.pack <$> normalizedTopComboSource (tcSource combo)
+                        , crcFinalEquity = tcFinalEquity combo
+                        , crcAnnualizedReturn = topComboMetricDouble "annualizedReturn" combo
+                        , crcScore = tcScore combo
+                        , crcOpenThreshold = tcOpenThreshold combo
+                        , crcCloseThreshold = tcCloseThreshold combo
+                        , crcParams = Just (Aeson.Object (tcParams combo))
+                        , crcMetrics = if KM.null metricsObj then Nothing else Just (Aeson.Object metricsObj)
+                        , crcCreatedAtMs = tcCreatedAtMs combo
+                        }
                     , tcParams combo
                     )
+            contents = mapMaybe content (tceCombos export)
+        -- Rewriting an unchanged row still rewrites its JSONB columns and every
+        -- combo_parameters row, which made each sync pass rewrite the whole board. Only
+        -- rows the upsert would actually change are written; the comparison runs inside
+        -- this transaction against the rows as stored, so other writers are respected.
+        stored <- fetchStoredComboRowContents conn [comboUuid | (comboUuid, _, _) <- contents]
+        let changed =
+                [ entry
+                | entry@(comboUuid, row, _) <- contents
+                , not (maybe False (`comboRowUpsertIsNoop` row) (M.lookup comboUuid stored))
+                ]
+        opCountMap <- fetchTopComboOperationCountsByUuid conn [comboUuid | (comboUuid, _, _) <- changed]
+        let replica (comboUuid, row, params) =
+                ( comboUuid
+                ,
+                    ( comboUuid
+                    , crcStrategyId row
+                    , crcSymbol row
+                    , crcInterval row
+                    , crcObjective row
+                    , crcSource row
+                    , crcFinalEquity row
+                    , crcAnnualizedReturn row
+                    , crcScore row
+                    , crcOpenThreshold row
+                    , crcCloseThreshold row
+                    , encodeJsonTextMaybe (crcParams row)
+                    , encodeJsonTextMaybe (crcMetrics row)
+                    , fromMaybe 0 (M.lookup comboUuid opCountMap)
+                    , crcCreatedAtMs row
+                    , now
+                    )
+                , crcStrategyId row
+                , params
+                )
         persistComboReplicas
             conn
             ( "INSERT INTO combos (combo_uuid, strategy_id, symbol, interval, objective, source, final_equity, annualized_return, score, open_threshold, close_threshold, params_json, metrics_json, operation_count, created_at_ms, updated_at_ms) "
@@ -21900,7 +21936,97 @@ persistTopCombosToDbBulk conn export =
                 <> "created_at_ms = COALESCE(combos.created_at_ms, EXCLUDED.created_at_ms), "
                 <> "updated_at_ms = EXCLUDED.updated_at_ms"
             )
-            (mapMaybe replica (tceCombos export))
+            (map replica changed)
+
+{- | The payload-derived content of the stored @combos@ rows among the given ids. A row
+whose JSON cannot be read back is left out, so it counts as changed and is rewritten.
+-}
+fetchStoredComboRowContents :: Connection -> [UUID.UUID] -> IO (M.Map UUID.UUID ComboRowContent)
+fetchStoredComboRowContents conn comboUuidsRaw =
+    let comboUuids = dedupeStable comboUuidsRaw
+     in if null comboUuids
+            then pure M.empty
+            else do
+                rows <-
+                    query
+                        conn
+                        ( "SELECT combo_uuid, strategy_id, symbol, interval, objective, source, final_equity, annualized_return, "
+                            <> "score, open_threshold, close_threshold, params_json::text, metrics_json::text, created_at_ms "
+                            <> "FROM combos WHERE combo_uuid = ANY(?::uuid[])"
+                        )
+                        (Only (PGArray comboUuids)) ::
+                        IO [StoredComboRow]
+                pure $
+                    M.fromList
+                        [ (storedComboUuid row, content)
+                        | row <- rows
+                        , Just content <- [storedComboContent row]
+                        ]
+
+-- | One stored @combos@ row as 'fetchStoredComboRowContents' selects it, JSON columns as text.
+data StoredComboRow = StoredComboRow
+    { storedComboUuid :: !UUID.UUID
+    , storedComboStrategyId :: !(Maybe Int)
+    , storedComboSymbol :: !(Maybe Text)
+    , storedComboInterval :: !(Maybe Text)
+    , storedComboObjective :: !(Maybe Text)
+    , storedComboSource :: !(Maybe Text)
+    , storedComboFinalEquity :: !(Maybe Double)
+    , storedComboAnnualizedReturn :: !(Maybe Double)
+    , storedComboScore :: !(Maybe Double)
+    , storedComboOpenThreshold :: !(Maybe Double)
+    , storedComboCloseThreshold :: !(Maybe Double)
+    , storedComboParamsText :: !(Maybe Text)
+    , storedComboMetricsText :: !(Maybe Text)
+    , storedComboCreatedAtMs :: !(Maybe Int64)
+    }
+
+instance FromRow StoredComboRow where
+    fromRow =
+        StoredComboRow
+            <$> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+
+-- | Nothing when a JSON column cannot be read back, so the row counts as changed.
+storedComboContent :: StoredComboRow -> Maybe ComboRowContent
+storedComboContent row = do
+    params <- readStoredJson (storedComboParamsText row)
+    metrics <- readStoredJson (storedComboMetricsText row)
+    pure
+        ComboRowContent
+            { crcStrategyId = storedComboStrategyId row
+            , crcSymbol = storedComboSymbol row
+            , crcInterval = storedComboInterval row
+            , crcObjective = storedComboObjective row
+            , crcSource = storedComboSource row
+            , crcFinalEquity = storedComboFinalEquity row
+            , crcAnnualizedReturn = storedComboAnnualizedReturn row
+            , crcScore = storedComboScore row
+            , crcOpenThreshold = storedComboOpenThreshold row
+            , crcCloseThreshold = storedComboCloseThreshold row
+            , crcParams = params
+            , crcMetrics = metrics
+            , crcCreatedAtMs = storedComboCreatedAtMs row
+            }
+  where
+    -- Nothing: unreadable JSON. Just Nothing: SQL NULL.
+    readStoredJson :: Maybe Text -> Maybe (Maybe Aeson.Value)
+    readStoredJson mText =
+        case mText of
+            Nothing -> Just Nothing
+            Just txt -> Just <$> Aeson.decodeStrict' (TE.encodeUtf8 txt)
 
 persistTopCombosHistoryMaybe :: FilePath -> S3State -> BL.ByteString -> IO ()
 persistTopCombosHistoryMaybe topJsonPath st contents = do
@@ -23099,30 +23225,85 @@ handleOptimizerCombos buildInfo mOps mStateSyncTarget projectRoot topCombosStore
     let ifNoneMatch = BS.unpack <$> lookupHeaderNormalized "If-None-Match" (Wai.requestHeaders req)
         etagHeaders = maybe [] (\tag -> [("ETag", BS.pack tag)]) mEtag
     let serveCached body = respond (jsonBytesWithHeaders status200 etagHeaders body)
-        cachedFor tag = do
-            cached <- readIORef (tcsResponseCache topCombosStore)
-            pure $ case cached of
-                Just (cachedTag, body) | cachedTag == tag -> Just body
-                _ -> Nothing
+        -- A body built for other inputs is served under its own tag and marked stale.
+        cachedHeaders tag
+            | Just tag == mEtag = etagHeaders
+            | otherwise = [("ETag", BS.pack tag), ("X-Top-Combos-Stale", "1")]
+    cached <- readIORef (tcsResponseCache topCombosStore)
     case (mEtag, ifNoneMatch) of
         (Just tag, Just given) | etagMatches given tag -> respond (Wai.responseLBS status304 (etagHeaders ++ noCacheHeaders) BL.empty)
-        _ -> do
-            -- The last built body is reused while its fingerprint still matches, and at most
-            -- one build runs at a time; a waiter re-checks the cache once it holds the gate.
-            hit <- maybe (pure Nothing) cachedFor mEtag
-            case hit of
-                Just body -> serveCached body
-                Nothing -> withLoggedTopCombosBuildGate "response" topCombosStore $ \_ -> do
-                    hit' <- maybe (pure Nothing) cachedFor mEtag
-                    case hit' of
-                        Just body -> serveCached body
+        _ -> case cached of
+            Just (cachedTag, body) | Just cachedTag == mEtag -> serveCached body
+            Just (staleTag, staleBody) -> do
+                -- A sync pass holds the build gate for minutes at a time, so a request never
+                -- queues behind it while an older body exists: the last build is served, marked
+                -- stale under its own tag, and a single background refresh rebuilds it.
+                startOptimizerCombosRefresh buildInfo mOps mStateSyncTarget projectRoot topCombosStore optimizerTmp
+                let staleHeaders = cachedHeaders staleTag
+                case ifNoneMatch of
+                    Just given | etagMatches given staleTag -> respond (Wai.responseLBS status304 (staleHeaders ++ noCacheHeaders) BL.empty)
+                    _ -> respond (jsonBytesWithHeaders status200 staleHeaders staleBody)
+            Nothing ->
+                -- Nothing built yet (first request after a start): build now, at most one at a
+                -- time. A waiter serves whatever body the build it waited for left behind.
+                withLoggedTopCombosBuildGate "response" topCombosStore $ \_ -> do
+                    hit <- readIORef (tcsResponseCache topCombosStore)
+                    case hit of
+                        Just (tag, body) -> respond (jsonBytesWithHeaders status200 (cachedHeaders tag) body)
                         Nothing -> do
                             built <- buildOptimizerCombosBody mOps mStateSyncTarget topCombosStore topJsonPath tmpPath fallbackPath
                             case built of
                                 Left errResponse -> respond errResponse
                                 Right body -> do
-                                    forM_ mEtag $ \tag -> writeIORef (tcsResponseCache topCombosStore) (Just (tag, body))
+                                    storeOptimizerCombosBody topCombosStore mEtag body
                                     serveCached body
+
+{- | Rebuild the cached @/optimizer/combos@ body in the background, at most one rebuild
+queued or running at a time. It waits for the build gate like any other build, so it
+never overlaps a sync pass, and it fingerprints the inputs only once it holds the gate.
+-}
+startOptimizerCombosRefresh :: BuildInfo -> Maybe OpsStore -> Maybe StateSyncTarget -> FilePath -> TopCombosStore -> FilePath -> IO ()
+startOptimizerCombosRefresh buildInfo mOps mStateSyncTarget projectRoot topCombosStore optimizerTmp = do
+    claimed <- claimTopCombosResponseRefresh topCombosStore
+    when claimed $
+        void $
+            forkIO $
+                ( do
+                    result <- trySync refresh :: IO (Either SomeException ())
+                    case result of
+                        Right () -> pure ()
+                        Left _ -> hPutStrLn stderr "WARN: background /optimizer/combos refresh failed; the previous body stays cached."
+                )
+                    `finally` releaseTopCombosResponseRefresh topCombosStore
+  where
+    topJsonPath = tcsPath topCombosStore
+    tmpPath = optimizerTmp </> optimizerCombosFileName
+    fallbackPath = projectRoot </> "web" </> "public" </> optimizerCombosFileName
+    refresh =
+        withLoggedTopCombosBuildGate "response-refresh" topCombosStore $ \_ -> do
+            mEtag <- optimizerCombosEtag buildInfo mOps topCombosStore [topJsonPath, tmpPath, fallbackPath]
+            cached <- readIORef (tcsResponseCache topCombosStore)
+            let current = case (mEtag, cached) of
+                    (Just tag, Just (cachedTag, _)) -> tag == cachedTag
+                    _ -> False
+            unless current $ do
+                built <- buildOptimizerCombosBody mOps mStateSyncTarget topCombosStore topJsonPath tmpPath fallbackPath
+                case built of
+                    Left _ -> pure ()
+                    Right body -> storeOptimizerCombosBody topCombosStore mEtag body
+
+{- | Cache a built body under its fingerprint. A body whose inputs could not be
+fingerprinted is kept under a tag that no fingerprint ever equals, so it is only ever
+served as the stale fallback and a later refresh replaces it.
+-}
+storeOptimizerCombosBody :: TopCombosStore -> Maybe String -> BS.ByteString -> IO ()
+storeOptimizerCombosBody topCombosStore mEtag body = do
+    tag <- case mEtag of
+        Just t -> pure t
+        Nothing -> do
+            now <- getTimestampMs
+            pure ("W/\"unfingerprinted-" ++ show now ++ "\"")
+    writeIORef (tcsResponseCache topCombosStore) (Just (tag, body))
 
 {- | Fingerprint of everything the combos response depends on. 'Nothing' when any
 input (a file, the database, the S3 replica) could not be fingerprinted or the build

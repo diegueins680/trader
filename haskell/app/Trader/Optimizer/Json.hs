@@ -2,7 +2,8 @@ module Trader.Optimizer.Json (
     encodePretty,
 ) where
 
-import Data.Aeson (Value (..), encode)
+import Data.Aeson (Value (..), toEncoding)
+import Data.Aeson.Encoding (fromEncoding)
 import qualified Data.Aeson.Key as Key
 import qualified Data.Aeson.KeyMap as KM
 import Data.ByteString.Builder (Builder)
@@ -22,7 +23,14 @@ renderValue indent val =
     case val of
         Object obj -> renderObject indent obj
         Array arr -> renderArray indent arr
-        _ -> BB.lazyByteString (encode val)
+        _ -> scalar val
+
+{- | Exactly the bytes of 'Data.Aeson.encode' (which is @toLazyByteString . fromEncoding .
+toEncoding@), appended to the enclosing builder. Running 'encode' per scalar allocated a
+fresh lazy ByteString for every leaf, which dominated writing a large leaderboard.
+-}
+scalar :: Value -> Builder
+scalar = fromEncoding . toEncoding
 
 renderObject :: Int -> KM.KeyMap Value -> Builder
 renderObject indent obj
@@ -45,7 +53,7 @@ renderArray indent arr
 
 renderPair :: Int -> (Key.Key, Value) -> Builder
 renderPair indent (k, v) =
-    indentSpaces indent <> BB.lazyByteString (encode (String (Key.toText k))) <> BB.string7 ": " <> renderValue indent v
+    indentSpaces indent <> scalar (String (Key.toText k)) <> BB.string7 ": " <> renderValue indent v
 
 indentSpaces :: Int -> Builder
 indentSpaces n = BB.string7 (replicate n ' ')
