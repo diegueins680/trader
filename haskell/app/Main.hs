@@ -11,7 +11,7 @@ import Control.Concurrent.Chan (Chan, dupChan, newChan, readChan, writeChan)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, swapMVar, takeMVar, tryPutMVar, tryReadMVar, withMVar)
 import Control.Concurrent.STM (atomically)
 import Control.Concurrent.STM.TBQueue (TBQueue, isFullTBQueue, newTBQueueIO, readTBQueue, writeTBQueue)
-import Control.Exception (AsyncException, IOException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, mask_, onException, throwIO, uninterruptibleMask_)
+import Control.Exception (AsyncException, IOException, SomeException, bracket, bracket_, displayException, evaluate, finally, fromException, mask, mask_, onException, throwIO, uninterruptibleMask_)
 import Control.Monad (forM, forM_, forever, unless, void, when)
 import Crypto.Hash (Digest, hash)
 import Crypto.Hash.Algorithms (MD5, SHA256)
@@ -23263,22 +23263,23 @@ queued or running at a time. It waits for the build gate like any other build, s
 never overlaps a sync pass, and it fingerprints the inputs only once it holds the gate.
 -}
 startOptimizerCombosRefresh :: BuildInfo -> Maybe OpsStore -> Maybe StateSyncTarget -> FilePath -> TopCombosStore -> FilePath -> IO ()
-startOptimizerCombosRefresh buildInfo mOps mStateSyncTarget projectRoot topCombosStore optimizerTmp = do
-    claimed <- claimTopCombosResponseRefresh topCombosStore
-    when claimed $
-        void $
-            forkIO $
-                ( do
-                    result <- trySync refresh :: IO (Either SomeException ())
-                    case result of
-                        Right () -> pure ()
-                        Left _ -> hPutStrLn stderr "WARN: background /optimizer/combos refresh failed; the previous body stays cached."
-                )
-                    `finally` releaseTopCombosResponseRefresh topCombosStore
+startOptimizerCombosRefresh buildInfo mOps mStateSyncTarget projectRoot topCombosStore optimizerTmp =
+    -- Masked from the claim to the fork, so an exception delivered to the request thread
+    -- in between cannot leave the slot claimed with no worker to release it.
+    mask $ \restore -> do
+        claimed <- claimTopCombosResponseRefresh topCombosStore
+        when claimed $
+            void (forkIO (restore worker `finally` releaseTopCombosResponseRefresh topCombosStore))
+                `onException` releaseTopCombosResponseRefresh topCombosStore
   where
     topJsonPath = tcsPath topCombosStore
     tmpPath = optimizerTmp </> optimizerCombosFileName
     fallbackPath = projectRoot </> "web" </> "public" </> optimizerCombosFileName
+    worker = do
+        result <- trySync refresh :: IO (Either SomeException ())
+        case result of
+            Right () -> pure ()
+            Left _ -> hPutStrLn stderr "WARN: background /optimizer/combos refresh failed; the previous body stays cached."
     refresh =
         withLoggedTopCombosBuildGate "response-refresh" topCombosStore $ \_ -> do
             mEtag <- optimizerCombosEtag buildInfo mOps topCombosStore [topJsonPath, tmpPath, fallbackPath]
@@ -23289,7 +23290,9 @@ startOptimizerCombosRefresh buildInfo mOps mStateSyncTarget projectRoot topCombo
             unless current $ do
                 built <- buildOptimizerCombosBody mOps mStateSyncTarget topCombosStore topJsonPath tmpPath fallbackPath
                 case built of
-                    Left _ -> pure ()
+                    -- The build's only refusal is "no combos available": drop the old body so
+                    -- the next request builds and returns that answer instead of removed combos.
+                    Left _ -> writeIORef (tcsResponseCache topCombosStore) Nothing
                     Right body -> storeOptimizerCombosBody topCombosStore mEtag body
 
 {- | Cache a built body under its fingerprint. A body whose inputs could not be
