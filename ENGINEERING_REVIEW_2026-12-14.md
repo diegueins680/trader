@@ -13,8 +13,9 @@
 > 2026-12-12 and 2026-12-13 reviews was restructured when it was merged:
 > the pause now lives in `Trader.App.FleetPreflightGate`, a clock-skew
 > rejection (`-1021`) counts as transient, and a saved pause applies only
-> to the API credentials that caused it. CHANGELOG.md describes the
-> merged behavior.
+> to the API credentials that caused it. The fixed exponent cap of 62
+> described in §2.1 was removed, because a multiplier near 1 never reached
+> `bpMaxDelaySec` under it. CHANGELOG.md describes the merged behavior.
 
 ## 0. Summary
 

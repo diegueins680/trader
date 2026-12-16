@@ -585,7 +585,7 @@
     "haskell/app/Trader/Ops/ComboRowContent.hs": "ace209bf3bd0d43d590cc4e16f4306feffa3e1a196d796288aefb7f6e809221a",
     "haskell/app/Trader/App/FleetPreflightBackoff.hs": "7d96d7f0baa20bc79172d4e99d5a6a8d582b07d0b71bda0c2467941ca371cfe9",
     "haskell/app/Trader/App/FleetPreflightGate.hs": "55903ae43921a3a052b3b4ae998bf3f3010fbc1cfad00fa3244568cc281721dd",
-    "haskell/app/Trader/App/TransientPreflightBackoff.hs": "8586ec6c30ae4f6a2f81bb24fa8286fa842f31f9931ffdc7a2df717d78b4eac7",
+    "haskell/app/Trader/App/TransientPreflightBackoff.hs": "f5a553e12068a22916446e0a3541bec7ef041aadaeffa992d15eb4daa018ef23",
     "haskell/app/Trader/Ops/GraduationTrace.hs": "58641427d0697afbab73e8f797d5ee4478c55c79eeeb5013093d6772f6320c85",
     "haskell/test/Trader/Test/GraduationTrace.hs": "772abcb35a4ddf03f59a00a0efc672a01f2e09a3c3ea825f1063f07158397a4a",
     "scripts/formal/causal_value.py": "dbe807e7d3d6ee00e841bb64c6e96a9a8c57aa6bf30944c89c174a7641e73e16",

@@ -171,12 +171,12 @@ transientPreflightDelaySec bp tppb count
             !cap = max initial (bpMaxDelaySec bp)
             !mult = max 1.0 (bpMultiplier bp)
             !overflow = max 0 (count - tppbThreshold tppb)
-            -- Clamp exponent to avoid IEEE infinities for pathological
-            -- counts; at exponent >= 62 the geometric term already
-            -- exceeds any realistic 'bpMaxDelaySec'.
-            !expClamped = min 62 overflow
+            -- No fixed exponent limit: a multiplier near 1 needs hundreds of
+            -- steps to reach the cap. With mult >= 1 and a finite exponent the
+            -- power is finite or +Infinity, never NaN, and the cap below
+            -- absorbs Infinity.
             raw :: Double
-            raw = fromIntegral initial * (mult ** fromIntegral expClamped)
+            raw = fromIntegral initial * (mult ** fromIntegral overflow)
             clipped = min (fromIntegral cap) (max (fromIntegral initial) raw)
          in min cap (max initial (truncate (clipped :: Double)))
 

@@ -76,6 +76,7 @@ transientPreflightBackoffSuite =
     , ("initial delay is clamped into [initial, cap] even if initial > cap", testDelayInitialAboveCap)
     , ("initial delay is clamped above zero", testDelayInitialNonPositive)
     , ("multiplier of 1.0 keeps delay flat at initial", testMultiplierOne)
+    , ("a multiplier near 1 still reaches the cap", testSmallMultiplierReachesCap)
     , ("negative prior counter is treated as 0", testNegativeCounter)
     ]
 
@@ -313,6 +314,14 @@ testDelayInitialNonPositive = do
     assertEq "clamped to 1" 1 (transientPreflightDelaySec bp tp2 5)
     let tp3 = tp{tppbInitialDelaySec = -100}
     assertEq "clamped to 1" 1 (transientPreflightDelaySec bp tp3 5)
+
+testSmallMultiplierReachesCap :: IO ()
+testSmallMultiplierReachesCap = do
+    -- 60 * 1.01^400 is about 3210 s, so the delay must sit at the 1800 s cap.
+    let bpSlow = bp{bpMultiplier = 1.01}
+    assertEq "delay@405" (bpMaxDelaySec bp) (transientPreflightDelaySec bpSlow tp 405)
+    assertEq "delay@1e6" (bpMaxDelaySec bp) (transientPreflightDelaySec bpSlow tp 1_000_000)
+    assertTrue "below cap early" (transientPreflightDelaySec bpSlow tp 70 < bpMaxDelaySec bp)
 
 testMultiplierOne :: IO ()
 testMultiplierOne = do
