@@ -24,6 +24,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), parseRequest_, requestHeaders)
 import Options.Applicative (ParserResult (..), auto, defaultPrefs, execParserPure, info, long, option, switch, value)
@@ -37,7 +38,7 @@ import Trader.App.Runtime (hashKeyHex, resolveTenantKeyFromParams, resolveTenant
 import Trader.Binance (BinanceTrade (..), FuturesPositionRisk (..), Kline (..), binanceExceptionSummary, futuresPositionRiskLeverageSane)
 import Trader.BinanceTradeAnalysis (attachBinanceTradeMaxPnl, binanceTradeMaxPnlKlineRanges)
 import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreRiskHaltFromStatus, restoreTradeMemoryFromStatus)
-import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
+import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, orderRejectionDefinitive, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
 import Trader.CapitalPreservation (
     CapitalPreservationConfig (..),
     CapitalPreservationReport (..),
@@ -403,11 +404,13 @@ import Trader.SignalGates (
     PredictorLiveness (..),
     SignalGateConfig (..),
     SignalThresholdBoundary (..),
+    confidenceEntryScale,
     defaultSignalGateConfig,
     directionalityWeakBandConfirmed,
     directionalityWeakBandConfirmedWithConfig,
     directionalityWeakBandConfirmedWithPrediction,
     dynamicRangePct,
+    entrySizeForFloor,
     finiteDouble,
     mkSignalThresholdBoundary,
     normalizeSignalEntryEdge,
@@ -455,9 +458,11 @@ import Trader.Test.AsyncSafe (asyncSafeSuite)
 import Trader.Test.AutoStartBackoff (autoStartBackoffSuite)
 import Trader.Test.BacktestGate (backtestGateSuite)
 import Trader.Test.BinanceProbe (binanceProbeSuite)
+import Trader.Test.ComboRowContent (comboRowContentSuite)
 import Trader.Test.Cors (corsSuite)
 import Trader.Test.DrainPool (drainPoolSuite)
 import Trader.Test.FleetPreflightBackoff (fleetPreflightBackoffSuite)
+import Trader.Test.FleetPreflightGate (fleetPreflightGateSuite)
 import Trader.Test.FormalVerification (formalVerificationSuite)
 import Trader.Test.GracefulShutdown (gracefulShutdownSuite, workerRegistrySuite)
 import Trader.Test.LiveRole (liveRoleSuite)
@@ -465,6 +470,7 @@ import Trader.Test.ManualTradeOwnership (manualTradeOwnershipSuite)
 import Trader.Test.MarketRisk (marketRiskSuite)
 import Trader.Test.NeuralGovernorRollout (neuralGovernorRolloutSuite)
 import Trader.Test.OnlineNeural (runOnlineNeuralTests)
+import Trader.Test.OptimizerJson (optimizerJsonSuite)
 import Trader.Test.OrderNumeric (orderNumericSuite)
 import Trader.Test.QuantityRounding (quantityRoundingSuite)
 import Trader.Test.Readiness (readinessSuite)
@@ -553,6 +559,7 @@ import Trader.Trading (
     BacktestCostAttribution (..),
     BacktestResult (..),
     EnsembleConfig (..),
+    ExchangeCloseBooking (..),
     ExitReason (..),
     IntrabarFill (..),
     OutcomeWeightConfig (..),
@@ -569,6 +576,7 @@ import Trader.Trading (
     emptyBacktestCostAttribution,
     entryEdge,
     entryGatesOk,
+    exchangeCloseBooking,
     exitReasonFromCode,
     feeBufferOk,
     mkEntryGateState,
@@ -630,6 +638,7 @@ main = do
     testVolConfHoldPreservesLivePosition
     testRiskHaltSurvivesRestart
     testMinExpectancyArmsAfterWarmup
+    testExchangeCloseBooksStopLoss
     testLongShortFlipCountsExitAndEntryTurnover
     testIntrabarTakeProfitUsesExitBarCost
     testIntrabarRoundTripRecordsExposure
@@ -746,6 +755,7 @@ main = do
     testMarketDataFreshnessAndContinuationInvariant
     testSignalGateEntryEdgeSpikeCapRegression
     testSignalGateNonFiniteEvidenceFailsClosed
+    testEntrySizeForFloorUsesEngineBase
     testSignalGateNonFiniteConfigFailsClosed
     testSignalGateEntryEdgeSpikeAuditWarning
 
@@ -822,6 +832,8 @@ main = do
     testBacktestRefreshBatchesPrioritizeRankedCombos
     testLiveComboFreshnessRequiresRecentBacktestEvidence
     testPrunedBacktestTombstonePreventsStaleResurrection
+    testLegacyTombstoneKeysStillDropCombos
+    testMergeKeepsNumberSpellingsDistinct
     testKeepAllUpdateKeepsUnprofitableComboStamped
     testTradeOutcomeWeightsSemantics
     testTradeOutcomeWeightsIncludeNewClose
@@ -966,7 +978,10 @@ main = do
     runSuite "binanceProbe" binanceProbeSuite
     runSuite "autoStartBackoff" autoStartBackoffSuite
     runSuite "fleetPreflightBackoff" fleetPreflightBackoffSuite
+    runSuite "fleetPreflightGate" fleetPreflightGateSuite
     runSuite "transientPreflightBackoff" transientPreflightBackoffSuite
+    runSuite "comboRowContent" comboRowContentSuite
+    runSuite "optimizerJson" optimizerJsonSuite
     runSuite "revenue" revenueSuite
 
 runSuite :: String -> [(String, IO ())] -> IO ()
@@ -6048,6 +6063,38 @@ testSignalGateEntryEdgeSpikeCapRegression = do
 -- Non-finite evidence must not exploit audit-only or optional-cap paths to
 -- authorize an entry. This bounded grid covers NaN and both infinities at the
 -- edge, confidence, volatility, trend, and regime gate boundaries.
+testEntrySizeForFloorUsesEngineBase :: IO ()
+testEntrySizeForFloorUsesEngineBase = do
+    let near a b = abs (a - b) < 1e-12
+    assert
+        "a unit-base method compares the floor with the engine's size, not the smaller live size"
+        (near (entrySizeForFloor True 0.1666 0.165 0.066) 0.165)
+    assert
+        "live-only amplification does not raise the compared size"
+        (near (entrySizeForFloor True 0.2 0.1 0.2) 0.1)
+    assert
+        "the compared size is capped at the maximum position size"
+        (near (entrySizeForFloor True 0.1666 0.66 0.066) 0.1666)
+    assert
+        "other methods compare the live scaled size itself"
+        (near (entrySizeForFloor False 0.1666 0.165 0.066) 0.066)
+    assert
+        "a negative or non-finite size compares as zero"
+        ( entrySizeForFloor True 0.1666 (-0.1) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (0 / 0) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (1 / 0) 0.066 == 0
+            && entrySizeForFloor False 0.1666 0.165 (-0.1) == 0
+        )
+    assert
+        "the confidence entry scale is 0 at the soft threshold, 1 at the hard one and linear between"
+        ( confidenceEntryScale 0.2 0.6 (Just 0.2) == 0
+            && confidenceEntryScale 0.2 0.6 (Just 0.6) == 1
+            && near (confidenceEntryScale 0.2 0.6 (Just 0.4)) 0.5
+        )
+    assert
+        "no hard threshold or no score leaves the entry unscaled"
+        (confidenceEntryScale 0.2 0 (Just 0.1) == 1 && confidenceEntryScale 0.2 0.6 Nothing == 1)
+
 testSignalGateNonFiniteEvidenceFailsClosed :: IO ()
 testSignalGateNonFiniteEvidenceFailsClosed = do
     let nonFinite = [0 / 0, 1 / 0, negate (1 / 0)]
@@ -8480,6 +8527,73 @@ testPrunedBacktestTombstonePreventsStaleResurrection = do
                 "a newer rediscovery after the tombstone is allowed back in"
                 (mergeWinnerScoreFromPayload rediscoveredMerge == Just 0.2)
 
+-- A tombstone stored under the legacy (unnormalized) identity still drops its combo,
+-- whether or not normalizing the identity changes it; an older tombstone does not.
+testLegacyTombstoneKeysStillDropCombos :: IO ()
+testLegacyTombstoneKeysStillDropCombos = do
+    let normalizedCombo = freshnessComboForTest 0.2 (Just 4000) (Just 4000)
+        unnormalizedCombo =
+            case normalizedCombo of
+                Aeson.Object o ->
+                    Aeson.Object
+                        ( KM.insert
+                            "params"
+                            (Aeson.object ["method" .= ("blend" :: T.Text), "lookback" .= (48 :: Int), "platform" .= ("binance" :: T.Text), "unused" .= Aeson.Null])
+                            o
+                        )
+                other -> other
+        legacyKey combo = maybe "" TE.decodeUtf8 (comboIdentityKey combo)
+        withTombstone droppedAt combo =
+            Aeson.object
+                [ "combos" .= [combo]
+                , "generatedAtMs" .= (5000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey combo, "droppedAtMs" .= (droppedAt :: Int64)]]
+                ]
+        survivors droppedAt combo = topCombosCount (mergeTopCombosPayloads 10 6000 [withTombstone droppedAt combo])
+    assert "the normalized and unnormalized identities differ" (comboIdentityKey normalizedCombo /= comboIdentityKey unnormalizedCombo)
+    assert "a legacy tombstone drops a combo whose identity is already normalized" (survivors 5000 normalizedCombo == 0)
+    assert "a legacy tombstone drops a combo whose identity normalizing changes" (survivors 5000 unnormalizedCombo == 0)
+    assert "an older legacy tombstone keeps the normalized combo" (survivors 3000 normalizedCombo == 1)
+    assert "an older legacy tombstone keeps the unnormalized combo" (survivors 3000 unnormalizedCombo == 1)
+    -- A row with no freshness of its own gets the payload's generatedAtMs as its creation
+    -- stamp when merged; its own payload's tombstone must still drop it.
+    let unstamped = freshnessComboForTest 0.2 Nothing Nothing
+        unstampedPayload =
+            Aeson.object
+                [ "combos" .= [unstamped]
+                , "generatedAtMs" .= (9000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey unstamped, "droppedAtMs" .= (5000 :: Int64)]]
+                ]
+    assert
+        "a tombstone drops its payload's unstamped row even though the payload is newer"
+        (topCombosCount (mergeTopCombosPayloads 10 10000 [unstampedPayload]) == 0)
+
+-- Identity keys are the pretty-encoded bytes, so 48 and 48.0 are different identities
+-- even though aeson calls the values equal; sharing keys across rows must not merge them.
+testMergeKeepsNumberSpellingsDistinct :: IO ()
+testMergeKeepsNumberSpellingsDistinct = do
+    let withLookback uuid lookback =
+            case freshnessComboForTest 0.2 (Just 4000) (Just 4000) of
+                Aeson.Object o ->
+                    Aeson.Object
+                        ( KM.insert "uuid" (Aeson.String uuid) $
+                            KM.insert "params" (Aeson.object ["method" .= ("blend" :: T.Text), "lookback" .= lookback]) o
+                        )
+                other -> other
+        decimal = fromMaybe (Aeson.Number 0) (Aeson.decode "48.0")
+        payload combos = Aeson.object ["combos" .= combos, "generatedAtMs" .= (5000 :: Int64), "source" .= ("spellings" :: T.Text)]
+        integral = withLookback "11111111-1111-1111-1111-111111111111" (Aeson.Number 48)
+        spelledDecimal = withLookback "22222222-2222-2222-2222-222222222222" decimal
+    assert "the two spellings are equal aeson values" (decimal == Aeson.Number 48)
+    assert "the two spellings have different identity keys" (comboIdentityKey integral /= comboIdentityKey spelledDecimal)
+    assert
+        "a merge keeps both spellings, across one or several replicas"
+        ( topCombosCount (mergeTopCombosPayloads 10 6000 [payload [integral, spelledDecimal]]) == 2
+            && topCombosCount (mergeTopCombosPayloads 10 6000 [payload [integral], payload [spelledDecimal], payload [integral]]) == 2
+        )
+
 mergeWinnerScoreFromPayload :: Aeson.Value -> Maybe Double
 mergeWinnerScoreFromPayload payload =
     case payload of
@@ -10566,6 +10680,50 @@ testMinExpectancyArmsAfterWarmup = do
     assert
         "a minimum-expectancy limit is in force once expectancy is evaluable"
         (armedMinExpectancy (Just 0.001) (Just (-0.002)) == Just 0.001 && isNothing (armedMinExpectancy Nothing (Just 0.1)))
+
+testExchangeCloseBooksStopLoss :: IO ()
+testExchangeCloseBooksStopLoss = do
+    let near a b = abs (a - b) < 1e-9
+        book sl tp dir = exchangeCloseBooking sl tp dir 100 100 0.5 0.001 1
+        longStop = book (Just 0.02) (Just 0.04) 1 100 101 97 99
+        longBoth = book (Just 0.02) (Just 0.04) 1 100 105 97 99
+        longTarget = book (Just 0.02) (Just 0.04) 1 100 105 99 104.5
+        shortStop = book (Just 0.02) (Just 0.04) (-1) 100 103 99 101
+        longGap = book (Just 0.02) (Just 0.04) 1 96 97 95 96.5
+        shortGap = book (Just 0.02) (Just 0.04) (-1) 104 105 103 104
+        noLevels = book Nothing Nothing 1 100 101 97 98
+        badBar = exchangeCloseBooking (Just 0.02) Nothing 1 100 100 0.5 0.001 1 (0 / 0) (0 / 0) (0 / 0) (0 / 0)
+    assert
+        "an exchange-side stop books the stop level and one side of costs"
+        ( ecbExitReason longStop == ExitStopLoss
+            && near (ecbExitPrice longStop) 98
+            && near (ecbExitEquity longStop) (0.99 * 0.999)
+            && near (ecbFeeCost longStop) (0.99 * 0.001)
+        )
+    assert
+        "a candle that touched both levels books the stop"
+        (ecbExitReason longBoth == ExitStopLoss)
+    assert
+        "an exchange-side target books the target level"
+        (ecbExitReason longTarget == ExitTakeProfit && near (ecbExitPrice longTarget) 104)
+    assert
+        "a short stop books the level above entry as a loss"
+        (ecbExitReason shortStop == ExitStopLoss && near (ecbExitPrice shortStop) 102 && ecbExitEquity shortStop < 1)
+    assert
+        "a candle that opens beyond the stop books the open, not the level"
+        (near (ecbExitPrice longGap) 96 && near (ecbExitPrice shortGap) 104 && ecbExitReason longGap == ExitStopLoss)
+    assert
+        "definitive venue rejections are told apart from ambiguous failures"
+        ( orderRejectionDefinitive "futures/order(limit) HTTP 400: Binance code -2019: Margin is insufficient."
+            && not (orderRejectionDefinitive "futures/order(limit) HTTP 503: Binance code -1007: Timeout waiting for response from backend server.")
+            && not (orderRejectionDefinitive "HttpExceptionRequest ResponseTimeout")
+        )
+    assert
+        "without a configured level the candle close is booked"
+        (ecbExitReason noLevels == ExitOther "EXCHANGE_RECONCILE" && near (ecbExitPrice noLevels) 98 && near (ecbExitEquity noLevels) (0.99 * 0.999))
+    assert
+        "a non-finite candle falls back to the last marked price and still pays costs"
+        (near (ecbExitPrice badBar) 100 && near (ecbExitEquity badBar) 0.999)
 
 testSnapshotRestartRestoresMemoryWithoutExposureScenario :: IO ()
 testSnapshotRestartRestoresMemoryWithoutExposureScenario = do

@@ -20,7 +20,7 @@ gate state, so each restart pays one preflight request + one
 today: 13 restarts, 13 avoidable preflight hits.
 
 This module adds a tiny, pure-round-trip JSON control file whose only
-job is to carry @(class, nextAllowedAtMs)@ across restarts so the loop
+job is to carry @(class, nextAllowedAtMs, account)@ across restarts so the loop
 can short-circuit on startup before touching Binance.
 
 Invariants exercised in 'Trader.Test.FleetPreflightBackoff':
@@ -42,7 +42,7 @@ Invariants exercised in 'Trader.Test.FleetPreflightBackoff':
     sentinel as "ready to retry". This closes the clock-regression /
     long-sleep failure mode.
 
-The schema is intentionally minimal (two fields) and versioned so a
+The schema is intentionally minimal (three fields) and versioned so a
 future audit can evolve it without breaking old files in the field.
 -}
 module Trader.App.FleetPreflightBackoff (
@@ -64,6 +64,7 @@ import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AT
 import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int64)
+import Data.Text (Text)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hClose, openTempFile)
@@ -79,6 +80,9 @@ data FleetPreflightState = FleetPreflightState
     , fpsUntilMs :: !Int64
     -- ^ Epoch milliseconds at which the loop may re-attempt the
     --   preflight 'futures/positionRisk' call.
+    , fpsAccount :: !Text
+    -- ^ Tenant key (a digest of the API credentials) the failure belongs to,
+    --   so new credentials are tried at once after a restart.
     }
     deriving (Eq, Show)
 
@@ -104,15 +108,16 @@ encodeFleetPreflight :: FleetPreflightState -> BL.ByteString
 encodeFleetPreflight s =
     Aeson.encode $
         Aeson.object
-            [ "schemaVersion" .= (1 :: Int)
+            [ "schemaVersion" .= (2 :: Int)
             , "class" .= errorClassJsonCode (fpsClass s)
             , "untilMs" .= fpsUntilMs s
+            , "account" .= fpsAccount s
             ]
 
 {- | Parse the persisted JSON. Rejects:
 
     * malformed JSON (returns 'Left' from 'Aeson.eitherDecode');
-    * unknown schema versions (strict '==' match on 1);
+    * unknown schema versions (strict '==' match on 2);
     * any class other than 'ErrAuth' or 'ErrPermanent' — a stale
       transient gate must never persist.
 
@@ -130,7 +135,7 @@ decodeFleetPreflight bs =
   where
     parser = Aeson.withObject "FleetPreflightState" $ \o -> do
         schemaVersion <- o .: "schemaVersion" :: AT.Parser Int
-        if schemaVersion /= 1
+        if schemaVersion /= 2
             then fail ("unsupported schemaVersion=" ++ show schemaVersion)
             else do
                 code <- o .: "class" :: AT.Parser String
@@ -142,7 +147,8 @@ decodeFleetPreflight bs =
                     ErrPermanent -> pure ()
                     _ -> fail ("class not persistable: " ++ code)
                 untilMs <- o .: "untilMs" :: AT.Parser Int64
-                pure FleetPreflightState{fpsClass = cls, fpsUntilMs = untilMs}
+                account <- o .: "account"
+                pure FleetPreflightState{fpsClass = cls, fpsUntilMs = untilMs, fpsAccount = account}
 
 {- | Pure safety filter applied after decode and before use. See module
   header for the invariants. Returns 'Nothing' when the persisted
@@ -183,20 +189,11 @@ defaultFleetPreflightPath :: FilePath -> FilePath
 defaultFleetPreflightPath projectRoot =
     projectRoot </> ".tmp" </> "trader" </> "fleet_preflight_backoff.json"
 
-{- | Read the persisted gate, if any. Never throws: any IO exception or
-  decode failure is reported as 'Right Nothing' with an optional
-  diagnostic message, so the caller can proceed as if no gate were
-  armed.
+{- | Read the persisted gate, if any. Never throws.
 
-  Returns:
-
-    * 'Right Nothing' — no file / parse-filter rejected / IO error.
-    * 'Right (Just (Just state, msg))' — file present and valid
-      (may include a diagnostic 'msg' about clamping or similar).
-    * 'Right (Just (Nothing, msg))' — file present but rejected by
-      the pure filter; caller should delete the file.
-
-  This never crashes the auto-start loop at startup.
+    * @Right (Just state)@: the file is present and valid.
+    * @Right Nothing@: no file, or the semantic filter rejected it.
+    * @Left message@: the file could not be read or is not JSON.
 -}
 readFleetPreflightFile ::
     FleetPreflightStore ->

@@ -120,9 +120,8 @@ testClassifyOrphanScanAuthWrapper =
         )
 
 {- | Dual invariant: a transient 503 wrapped by the same preflight prefix
-must NOT arm the fleet-preflight backoff (it heals on its own at the
-regular 30 s poll cadence). ErrTransient is the signal the gate uses to
-leave the cycle running.
+must not open the auth circuit: one transient failure keeps the regular
+poll cadence, and only a run of them arms the shorter transient pause.
 -}
 testClassifyOrphanScanTransientWrapper :: IO ()
 testClassifyOrphanScanTransientWrapper =

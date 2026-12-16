@@ -30,8 +30,9 @@ import GHC.Utils.Outputable (ppr)
 import System.Environment (getArgs)
 import System.FilePath (takeDirectory, (</>))
 
+-- -O1 changes code generation only, never what the parser reads.
 allowedFlags :: [String]
-allowedFlags = map ("-X" ++) ["ApplicativeDo", "BangPatterns", "DeriveGeneric", "DuplicateRecordFields", "FlexibleInstances", "LambdaCase", "NumericUnderscores", "OverloadedStrings", "PatternSynonyms", "RecordWildCards", "ScopedTypeVariables", "TupleSections"]
+allowedFlags = "-O1" : map ("-X" ++) ["ApplicativeDo", "BangPatterns", "DeriveGeneric", "DuplicateRecordFields", "FlexibleInstances", "LambdaCase", "NumericUnderscores", "OverloadedStrings", "PatternSynonyms", "RecordWildCards", "ScopedTypeVariables", "TupleSections"]
 
 parseSource :: DynFlags -> FilePath -> IO ()
 parseSource base path = do

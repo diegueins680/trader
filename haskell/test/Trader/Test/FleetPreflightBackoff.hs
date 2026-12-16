@@ -57,7 +57,7 @@ maxOpenMs = 3_600_000
 
 testRoundTripAuth :: IO ()
 testRoundTripAuth = do
-    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + 1_234_567}
+    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + 1_234_567, fpsAccount = "account"}
         enc = encodeFleetPreflight s
     case decodeFleetPreflight enc of
         Left err -> error ("decode failed: " ++ err)
@@ -66,7 +66,7 @@ testRoundTripAuth = do
 
 testRoundTripPermanent :: IO ()
 testRoundTripPermanent = do
-    let s = FleetPreflightState{fpsClass = ErrPermanent, fpsUntilMs = now + 7_200_000}
+    let s = FleetPreflightState{fpsClass = ErrPermanent, fpsUntilMs = now + 7_200_000, fpsAccount = "account"}
         enc = encodeFleetPreflight s
     case decodeFleetPreflight enc of
         Left err -> error ("decode failed: " ++ err)
@@ -80,7 +80,7 @@ heal on the regular poll cadence.
 -}
 testRejectTransient :: IO ()
 testRejectTransient = do
-    let bs = BL8.pack "{\"schemaVersion\":1,\"class\":\"transient\",\"untilMs\":1800003600000}"
+    let bs = BL8.pack "{\"schemaVersion\":2,\"class\":\"transient\",\"untilMs\":1800003600000,\"account\":\"account\"}"
     case decodeFleetPreflight bs of
         Right Nothing -> pure ()
         Right (Just s) -> error ("decoder accepted transient: " ++ show s)
@@ -88,7 +88,7 @@ testRejectTransient = do
 
 testRejectUnknown :: IO ()
 testRejectUnknown = do
-    let bs = BL8.pack "{\"schemaVersion\":1,\"class\":\"unknown\",\"untilMs\":1800003600000}"
+    let bs = BL8.pack "{\"schemaVersion\":2,\"class\":\"unknown\",\"untilMs\":1800003600000,\"account\":\"account\"}"
     case decodeFleetPreflight bs of
         Right Nothing -> pure ()
         Right (Just s) -> error ("decoder accepted unknown: " ++ show s)
@@ -96,10 +96,10 @@ testRejectUnknown = do
 
 testRejectSchemaVersion :: IO ()
 testRejectSchemaVersion = do
-    let bs = BL8.pack "{\"schemaVersion\":2,\"class\":\"auth\",\"untilMs\":1800003600000}"
+    let bs = BL8.pack "{\"schemaVersion\":3,\"class\":\"auth\",\"untilMs\":1800003600000,\"account\":\"account\"}"
     case decodeFleetPreflight bs of
         Right Nothing -> pure ()
-        Right (Just s) -> error ("decoder accepted v2: " ++ show s)
+        Right (Just s) -> error ("decoder accepted v3: " ++ show s)
         Left err -> error ("decoder failed hard on schemaVersion filter: " ++ err)
 
 testDecodeMalformed :: IO ()
@@ -111,7 +111,7 @@ testDecodeMalformed = do
 
 testDecodeMissingFields :: IO ()
 testDecodeMissingFields = do
-    let bs = BL8.pack "{\"schemaVersion\":1,\"class\":\"auth\"}" -- missing untilMs
+    let bs = BL8.pack "{\"schemaVersion\":2,\"class\":\"auth\"}" -- missing untilMs
     case decodeFleetPreflight bs of
         Right Nothing -> pure ()
         other -> error ("decoder did not reject missing untilMs: " ++ show other)
@@ -119,7 +119,7 @@ testDecodeMissingFields = do
 testClampStaleDropped :: IO ()
 testClampStaleDropped = do
     -- untilMs is more than stalenessWindowMs in the past, so the gate is stale
-    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now - stalenessWindowMs - 1_000}
+    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now - stalenessWindowMs - 1_000, fpsAccount = "account"}
     case clampFleetPreflight now maxOpenMs (Just s) of
         Nothing -> pure ()
         Just s' -> error ("stale sentinel not dropped: " ++ show s')
@@ -127,7 +127,7 @@ testClampStaleDropped = do
 testClampWithinSlack :: IO ()
 testClampWithinSlack = do
     -- Just inside the slack window — must be kept.
-    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now - 1_000}
+    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now - 1_000, fpsAccount = "account"}
     case clampFleetPreflight now maxOpenMs (Just s) of
         Just s' -> expectEq "clamp kept within-slack" s s'
         Nothing -> error "within-slack sentinel dropped"
@@ -135,7 +135,7 @@ testClampWithinSlack = do
 testClampFarFuture :: IO ()
 testClampFarFuture = do
     -- A corrupt/bogus write dated well past the auth-circuit window.
-    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + maxOpenMs * 100}
+    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + maxOpenMs * 100, fpsAccount = "account"}
     case clampFleetPreflight now maxOpenMs (Just s) of
         Just s' -> do
             expectEq "clamp class preserved" ErrAuth (fpsClass s')
@@ -147,7 +147,7 @@ testClampFarFuture = do
 
 testClampPreserves :: IO ()
 testClampPreserves = do
-    let s = FleetPreflightState{fpsClass = ErrPermanent, fpsUntilMs = now + 100_000}
+    let s = FleetPreflightState{fpsClass = ErrPermanent, fpsUntilMs = now + 100_000, fpsAccount = "account"}
     case clampFleetPreflight now maxOpenMs (Just s) of
         Just s' -> expectEq "clamp preserves reasonable value" s s'
         Nothing -> error "reasonable sentinel dropped"
@@ -182,7 +182,7 @@ withTempStore =
 
 testFileRoundTrip :: IO ()
 testFileRoundTrip = withTempStore $ \store -> do
-    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + 1_500_000}
+    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + 1_500_000, fpsAccount = "account"}
     writeResult <- writeFleetPreflightFile store s
     case writeResult of
         Left err -> error ("write failed: " ++ err)
@@ -224,7 +224,7 @@ testClearIdempotent = withTempStore $ \store -> do
 
 testClearRemovesFile :: IO ()
 testClearRemovesFile = withTempStore $ \store -> do
-    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + 100_000}
+    let s = FleetPreflightState{fpsClass = ErrAuth, fpsUntilMs = now + 100_000, fpsAccount = "account"}
     writeResult <- writeFleetPreflightFile store s
     case writeResult of
         Left err -> error ("prep write failed: " ++ err)
