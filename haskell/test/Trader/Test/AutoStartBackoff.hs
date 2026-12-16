@@ -50,6 +50,8 @@ autoStartBackoffSuite =
     , ("fingerprint preserves ErrorClass classification", testFingerprintPreservesClass)
     , ("sbLastErrorMessage stores the fingerprint, not the raw message", testBackoffStoresFingerprint)
     , ("backoff stores the same fingerprint across IP rotation", testBackoffStableAcrossIps)
+    , ("orphan-scan wrapper message still classifies as ErrAuth", testClassifyOrphanScanAuthWrapper)
+    , ("orphan-scan wrapper message with transient 503 stays ErrTransient", testClassifyOrphanScanTransientWrapper)
     ]
 
 policy :: BackoffPolicy
@@ -101,6 +103,34 @@ testClassifyUnknown =
         "no useful structure"
         ErrUnknown
         (classifyAutoStartError "something went sideways but who knows")
+
+{- | Engineering review 2026-12-12: the fleet-preflight (orphan-scan) wraps
+the raw Binance error with a human prefix before 'logChanged' sees it.
+The fleet-preflight backoff gate relies on 'classifyAutoStartError' still
+returning 'ErrAuth' through that wrapper, so this pins the shape of the
+production log line verbatim.
+-}
+testClassifyOrphanScanAuthWrapper :: IO ()
+testClassifyOrphanScanAuthWrapper =
+    expectEq
+        "orphan-scan preflight wrapper"
+        ErrAuth
+        ( classifyAutoStartError
+            "Live bot auto-start blocked: unable to inspect existing Binance positions before starting or rotating bots: futures/positionRisk HTTP 401: Binance code -2015: Invalid API-key, IP, or permissions for action"
+        )
+
+{- | Dual invariant: a transient 503 wrapped by the same preflight prefix
+must not open the auth circuit: one transient failure keeps the regular
+poll cadence, and only a run of them arms the shorter transient pause.
+-}
+testClassifyOrphanScanTransientWrapper :: IO ()
+testClassifyOrphanScanTransientWrapper =
+    expectEq
+        "orphan-scan preflight wrapper (503)"
+        ErrTransient
+        ( classifyAutoStartError
+            "Live bot auto-start blocked: unable to inspect existing Binance positions before starting or rotating bots: futures/positionRisk HTTP 503: Service Unavailable"
+        )
 
 testTransientMonotone :: IO ()
 testTransientMonotone = do

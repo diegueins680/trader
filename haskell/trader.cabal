@@ -14,6 +14,9 @@ executable trader-hs
                      , Trader.BinanceTradeAnalysis
                      , Trader.Api.Routes
                      , Trader.App.AutoStartBackoff
+                     , Trader.App.FleetPreflightBackoff
+                     , Trader.App.FleetPreflightGate
+                     , Trader.App.TransientPreflightBackoff
                      , Trader.App.BinanceProbe
                      , Trader.App.Csv
                      , Trader.App.Env
@@ -310,6 +313,9 @@ test-suite trader-tests
                      , Trader.BinanceTradeAnalysis
                      , Trader.Api.Routes
                      , Trader.App.AutoStartBackoff
+                     , Trader.App.FleetPreflightBackoff
+                     , Trader.App.FleetPreflightGate
+                     , Trader.App.TransientPreflightBackoff
                      , Trader.App.BinanceProbe
                      , Trader.App.Env
                      , Trader.Cache
@@ -408,6 +414,9 @@ test-suite trader-tests
                      , Trader.Split
                      , Trader.Symbol
                      , Trader.Test.AutoStartBackoff
+                     , Trader.Test.FleetPreflightBackoff
+                     , Trader.Test.FleetPreflightGate
+                     , Trader.Test.TransientPreflightBackoff
                      , Trader.Test.ComboRowContent
                      , Trader.Test.OptimizerJson
                      , Trader.Test.BinanceProbe

@@ -125,6 +125,8 @@ import Trader.App.BacktestGate (BacktestFailure (..), BacktestGate, btTimeoutSec
 import Trader.App.BinanceProbe (BinanceErrorInfo (..), binanceAuthFailureFromMessage, binanceTradeTestConfirmsAuth, parseBinanceError)
 import Trader.App.Csv (loadCsvPriceSeries)
 import Trader.App.Env (canonicalizeUuidEnvValues, getBuildCommit, loadEnvFile, traderVersion)
+import Trader.App.FleetPreflightBackoff (FleetPreflightStore (..), fleetPreflightPathFor)
+import Trader.App.FleetPreflightGate (openFleetPreflightGate, recordFleetPreflight, waitForFleetPreflight)
 import Trader.App.GracefulShutdown (
     DrainController,
     ShutdownPhase (..),
@@ -181,6 +183,7 @@ import Trader.App.Runtime (
     tenantKeyFromBinanceKeys,
     tenantKeyFromCoinbaseKeys,
  )
+import Trader.App.TransientPreflightBackoff (TransientPreflightPolicy (..), defaultTransientPreflightPolicy)
 import Trader.App.WorkerPublication (WorkerPlan (..), publishWorker)
 import Trader.Binance (
     BinanceEnv (..),
@@ -9574,6 +9577,34 @@ autoStartBackoffPolicyFromEnv = do
             , bpPermanentOpenSec = permanent
             }
 
+{- | Environment-tunable transient-preflight gate policy (engineering
+review 2026-12-14). The defaults come from
+'defaultTransientPreflightPolicy'. These knobs exist so operators can
+shorten the arm window during a transient-outage incident without
+redeploying, or lift the threshold during a known noisy-provider
+window. Bounds mirror the existing 'autoStartBackoffPolicyFromEnv'
+env-parse style.
+-}
+autoStartTransientPreflightPolicyFromEnv :: IO TransientPreflightPolicy
+autoStartTransientPreflightPolicyFromEnv = do
+    threshold <-
+        readBoundedIntEnv
+            "TRADER_BOT_AUTOSTART_TRANSIENT_PREFLIGHT_THRESHOLD"
+            1
+            200
+            (tppbThreshold defaultTransientPreflightPolicy)
+    initial <-
+        readBoundedIntEnv
+            "TRADER_BOT_AUTOSTART_TRANSIENT_PREFLIGHT_INITIAL_SEC"
+            1
+            3600
+            (tppbInitialDelaySec defaultTransientPreflightPolicy)
+    pure
+        defaultTransientPreflightPolicy
+            { tppbThreshold = threshold
+            , tppbInitialDelaySec = initial
+            }
+
 {- | Global auth-circuit policy: how many distinct auth-failed symbols trip the
 pause, and how long the pause holds before the loop reprobes.
 -}
@@ -11007,6 +11038,22 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                         backoffRef <- newIORef (HM.empty :: HM.HashMap String SymbolBackoff)
                         circuitWarnRef <- newIORef Nothing
                         skippedWarnRef <- newIORef HM.empty
+                        -- Pause between position scans after Binance rejects one (see
+                        -- 'Trader.App.FleetPreflightGate'). Nothing is scanned when trading is off.
+                        transientPreflightPolicy <- autoStartTransientPreflightPolicyFromEnv
+                        fleetPreflightPath <-
+                            fleetPreflightPathFor
+                                <$> lookupEnv "TRADER_FLEET_PREFLIGHT_BACKOFF_PATH"
+                                <*> stateDirFromEnv
+                                <*> getCurrentDirectory
+                        fleetPreflightGate <-
+                            openFleetPreflightGate
+                                getTimestampMs
+                                putStrLn
+                                (FleetPreflightStore fleetPreflightPath)
+                                tenantKey
+                                backoffPolicy
+                                transientPreflightPolicy
                         let formatList xs =
                                 if null xs
                                     then "none"
@@ -11407,6 +11454,7 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                                         if orphanScanReady && inventoryReconciled && null adoptionStartingSymbols && manualInFlightAtScan == 0
                                             then ReadyAt scanEpoch scannedAtMs
                                             else NotReady
+                                when (bsTradeEnabled settings) (recordFleetPreflight fleetPreflightGate orphanActionsOrErr)
                                 let adoptionPrioritySymbols = dedupeStable (orphanSymbols ++ adoptionStartingSymbols)
                                     adoptionPriority = not (null adoptionPrioritySymbols)
                                 if adoptionPriority
@@ -11591,8 +11639,12 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                                 when (startupPhase && orphanScanReady && not adoptionPriority) $ do
                                     writeIORef startupPhaseRef False
                                     putStrLn "Live bot auto-start startup phase complete; enabling steady-state top-combo targets."
+                                awaitFleetPreflight
                                 sleepSec pollSec
                                 loop
+                            awaitFleetPreflight =
+                                when (bsTradeEnabled settings) (waitForFleetPreflight sleepSec pollSec fleetPreflightGate)
+                        awaitFleetPreflight
                         loop
 
 botStop :: BotController -> TenantKey -> Maybe String -> IO [BotState]

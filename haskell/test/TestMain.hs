@@ -461,6 +461,8 @@ import Trader.Test.BinanceProbe (binanceProbeSuite)
 import Trader.Test.ComboRowContent (comboRowContentSuite)
 import Trader.Test.Cors (corsSuite)
 import Trader.Test.DrainPool (drainPoolSuite)
+import Trader.Test.FleetPreflightBackoff (fleetPreflightBackoffSuite)
+import Trader.Test.FleetPreflightGate (fleetPreflightGateSuite)
 import Trader.Test.FormalVerification (formalVerificationSuite)
 import Trader.Test.GracefulShutdown (gracefulShutdownSuite, workerRegistrySuite)
 import Trader.Test.LiveRole (liveRoleSuite)
@@ -476,6 +478,7 @@ import Trader.Test.ResearchPolicy (runResearchPolicyTests)
 import Trader.Test.Revenue (revenueSuite)
 import Trader.Test.TechnicalAnalysis (runTechnicalAnalysisTests)
 import Trader.Test.TradeLogRiskState (tradeLogRiskStateSuite)
+import Trader.Test.TransientPreflightBackoff (transientPreflightBackoffSuite)
 import Trader.Test.WorkerPublication (workerPublicationSuite)
 import Trader.ThresholdCalibration (
     CalibrationMethod (..),
@@ -974,6 +977,9 @@ main = do
     runSuite "neuralGovernorRollout" neuralGovernorRolloutSuite
     runSuite "binanceProbe" binanceProbeSuite
     runSuite "autoStartBackoff" autoStartBackoffSuite
+    runSuite "fleetPreflightBackoff" fleetPreflightBackoffSuite
+    runSuite "fleetPreflightGate" fleetPreflightGateSuite
+    runSuite "transientPreflightBackoff" transientPreflightBackoffSuite
     runSuite "comboRowContent" comboRowContentSuite
     runSuite "optimizerJson" optimizerJsonSuite
     runSuite "revenue" revenueSuite
