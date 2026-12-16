@@ -1,3 +1,7 @@
+-- Pretty-encodes every combo identity on each leaderboard sync pass; the executable
+-- otherwise builds at -O0.
+{-# OPTIONS_GHC -O1 #-}
+
 module Trader.Optimizer.Json (
     encodePretty,
 ) where

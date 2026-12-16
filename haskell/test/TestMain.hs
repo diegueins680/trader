@@ -24,6 +24,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), parseRequest_, requestHeaders)
 import Options.Applicative (ParserResult (..), auto, defaultPrefs, execParserPure, info, long, option, switch, value)
@@ -828,6 +829,8 @@ main = do
     testBacktestRefreshBatchesPrioritizeRankedCombos
     testLiveComboFreshnessRequiresRecentBacktestEvidence
     testPrunedBacktestTombstonePreventsStaleResurrection
+    testLegacyTombstoneKeysStillDropCombos
+    testMergeKeepsNumberSpellingsDistinct
     testKeepAllUpdateKeepsUnprofitableComboStamped
     testTradeOutcomeWeightsSemantics
     testTradeOutcomeWeightsIncludeNewClose
@@ -8517,6 +8520,73 @@ testPrunedBacktestTombstonePreventsStaleResurrection = do
             assert
                 "a newer rediscovery after the tombstone is allowed back in"
                 (mergeWinnerScoreFromPayload rediscoveredMerge == Just 0.2)
+
+-- A tombstone stored under the legacy (unnormalized) identity still drops its combo,
+-- whether or not normalizing the identity changes it; an older tombstone does not.
+testLegacyTombstoneKeysStillDropCombos :: IO ()
+testLegacyTombstoneKeysStillDropCombos = do
+    let normalizedCombo = freshnessComboForTest 0.2 (Just 4000) (Just 4000)
+        unnormalizedCombo =
+            case normalizedCombo of
+                Aeson.Object o ->
+                    Aeson.Object
+                        ( KM.insert
+                            "params"
+                            (Aeson.object ["method" .= ("blend" :: T.Text), "lookback" .= (48 :: Int), "platform" .= ("binance" :: T.Text), "unused" .= Aeson.Null])
+                            o
+                        )
+                other -> other
+        legacyKey combo = maybe "" TE.decodeUtf8 (comboIdentityKey combo)
+        withTombstone droppedAt combo =
+            Aeson.object
+                [ "combos" .= [combo]
+                , "generatedAtMs" .= (5000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey combo, "droppedAtMs" .= (droppedAt :: Int64)]]
+                ]
+        survivors droppedAt combo = topCombosCount (mergeTopCombosPayloads 10 6000 [withTombstone droppedAt combo])
+    assert "the normalized and unnormalized identities differ" (comboIdentityKey normalizedCombo /= comboIdentityKey unnormalizedCombo)
+    assert "a legacy tombstone drops a combo whose identity is already normalized" (survivors 5000 normalizedCombo == 0)
+    assert "a legacy tombstone drops a combo whose identity normalizing changes" (survivors 5000 unnormalizedCombo == 0)
+    assert "an older legacy tombstone keeps the normalized combo" (survivors 3000 normalizedCombo == 1)
+    assert "an older legacy tombstone keeps the unnormalized combo" (survivors 3000 unnormalizedCombo == 1)
+    -- A row with no freshness of its own gets the payload's generatedAtMs as its creation
+    -- stamp when merged; its own payload's tombstone must still drop it.
+    let unstamped = freshnessComboForTest 0.2 Nothing Nothing
+        unstampedPayload =
+            Aeson.object
+                [ "combos" .= [unstamped]
+                , "generatedAtMs" .= (9000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey unstamped, "droppedAtMs" .= (5000 :: Int64)]]
+                ]
+    assert
+        "a tombstone drops its payload's unstamped row even though the payload is newer"
+        (topCombosCount (mergeTopCombosPayloads 10 10000 [unstampedPayload]) == 0)
+
+-- Identity keys are the pretty-encoded bytes, so 48 and 48.0 are different identities
+-- even though aeson calls the values equal; sharing keys across rows must not merge them.
+testMergeKeepsNumberSpellingsDistinct :: IO ()
+testMergeKeepsNumberSpellingsDistinct = do
+    let withLookback uuid lookback =
+            case freshnessComboForTest 0.2 (Just 4000) (Just 4000) of
+                Aeson.Object o ->
+                    Aeson.Object
+                        ( KM.insert "uuid" (Aeson.String uuid) $
+                            KM.insert "params" (Aeson.object ["method" .= ("blend" :: T.Text), "lookback" .= lookback]) o
+                        )
+                other -> other
+        decimal = fromMaybe (Aeson.Number 0) (Aeson.decode "48.0")
+        payload combos = Aeson.object ["combos" .= combos, "generatedAtMs" .= (5000 :: Int64), "source" .= ("spellings" :: T.Text)]
+        integral = withLookback "11111111-1111-1111-1111-111111111111" (Aeson.Number 48)
+        spelledDecimal = withLookback "22222222-2222-2222-2222-222222222222" decimal
+    assert "the two spellings are equal aeson values" (decimal == Aeson.Number 48)
+    assert "the two spellings have different identity keys" (comboIdentityKey integral /= comboIdentityKey spelledDecimal)
+    assert
+        "a merge keeps both spellings, across one or several replicas"
+        ( topCombosCount (mergeTopCombosPayloads 10 6000 [payload [integral, spelledDecimal]]) == 2
+            && topCombosCount (mergeTopCombosPayloads 10 6000 [payload [integral], payload [spelledDecimal], payload [integral]]) == 2
+        )
 
 mergeWinnerScoreFromPayload :: Aeson.Value -> Maybe Double
 mergeWinnerScoreFromPayload payload =
