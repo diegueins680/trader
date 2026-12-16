@@ -58,7 +58,7 @@ module Trader.App.FleetPreflightBackoff (
     clearFleetPreflightFile,
 ) where
 
-import Control.Exception (IOException, try)
+import Control.Exception (IOException)
 import Data.Aeson ((.:), (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AT
@@ -69,6 +69,7 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, re
 import System.FilePath (takeDirectory, (</>))
 import System.IO (hClose, openTempFile)
 
+import Trader.App.AsyncSafe (trySync)
 import Trader.App.AutoStartBackoff (ErrorClass (..))
 
 -- | Persisted record. Minimal by design.
@@ -203,7 +204,7 @@ readFleetPreflightFile store = do
     if not exists
         then pure (Right Nothing)
         else do
-            result <- try (BL.readFile (fpsPath store)) :: IO (Either IOException BL.ByteString)
+            result <- trySync (BL.readFile (fpsPath store)) :: IO (Either IOException BL.ByteString)
             case result of
                 Left ioe -> pure (Left ("io error reading " ++ fpsPath store ++ ": " ++ show ioe))
                 Right bs -> case decodeFleetPreflight bs of
@@ -218,7 +219,7 @@ writeFleetPreflightFile :: FleetPreflightStore -> FleetPreflightState -> IO (Eit
 writeFleetPreflightFile store s = do
     let path = fpsPath store
         dir = takeDirectory path
-    result <- try $ do
+    result <- trySync $ do
         createDirectoryIfMissing True dir
         (tmp, h) <- openTempFile dir "fleet_preflight_backoff.json.tmp"
         BL.hPut h (encodeFleetPreflight s)
@@ -236,7 +237,7 @@ clearFleetPreflightFile store = do
     if not exists
         then pure (Right ())
         else do
-            result <- try (removeFile path) :: IO (Either IOException ())
+            result <- trySync (removeFile path) :: IO (Either IOException ())
             case result of
                 Left ioe -> pure (Left ("io error removing " ++ path ++ ": " ++ show ioe))
                 Right _ -> pure (Right ())
