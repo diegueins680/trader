@@ -125,7 +125,7 @@ import Trader.App.BacktestGate (BacktestFailure (..), BacktestGate, btTimeoutSec
 import Trader.App.BinanceProbe (BinanceErrorInfo (..), binanceAuthFailureFromMessage, binanceTradeTestConfirmsAuth, parseBinanceError)
 import Trader.App.Csv (loadCsvPriceSeries)
 import Trader.App.Env (canonicalizeUuidEnvValues, getBuildCommit, loadEnvFile, traderVersion)
-import Trader.App.FleetPreflightBackoff (FleetPreflightStore (..), defaultFleetPreflightPath)
+import Trader.App.FleetPreflightBackoff (FleetPreflightStore (..), fleetPreflightPathFor)
 import Trader.App.FleetPreflightGate (openFleetPreflightGate, recordFleetPreflight, waitForFleetPreflight)
 import Trader.App.GracefulShutdown (
     DrainController,
@@ -11042,8 +11042,10 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                         -- 'Trader.App.FleetPreflightGate'). Nothing is scanned when trading is off.
                         transientPreflightPolicy <- autoStartTransientPreflightPolicyFromEnv
                         fleetPreflightPath <-
-                            maybe (defaultFleetPreflightPath <$> getCurrentDirectory) pure
-                                =<< lookupEnv "TRADER_FLEET_PREFLIGHT_BACKOFF_PATH"
+                            fleetPreflightPathFor
+                                <$> lookupEnv "TRADER_FLEET_PREFLIGHT_BACKOFF_PATH"
+                                <*> stateDirFromEnv
+                                <*> getCurrentDirectory
                         fleetPreflightGate <-
                             openFleetPreflightGate
                                 getTimestampMs

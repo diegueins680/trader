@@ -53,6 +53,7 @@ module Trader.App.FleetPreflightBackoff (
     clampFleetPreflight,
     stalenessWindowMs,
     defaultFleetPreflightPath,
+    fleetPreflightPathFor,
     readFleetPreflightFile,
     writeFleetPreflightFile,
     clearFleetPreflightFile,
@@ -63,7 +64,9 @@ import Data.Aeson ((.:), (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Types as AT
 import qualified Data.ByteString.Lazy as BL
+import Data.Char (isSpace)
 import Data.Int (Int64)
+import Data.List (dropWhileEnd)
 import Data.Text (Text)
 import System.Directory (createDirectoryIfMissing, doesFileExist, removeFile, renameFile)
 import System.FilePath (takeDirectory, (</>))
@@ -189,6 +192,26 @@ clampFleetPreflight now maxOpenMs (Just s)
 defaultFleetPreflightPath :: FilePath -> FilePath
 defaultFleetPreflightPath projectRoot =
     projectRoot </> ".tmp" </> "trader" </> "fleet_preflight_backoff.json"
+
+{- | Where the pause is saved: @TRADER_FLEET_PREFLIGHT_BACKOFF_PATH@ when set,
+  else the state directory (@TRADER_STATE_DIR@, a persistent volume in the
+  Docker deployment), else 'defaultFleetPreflightPath' under the project root.
+-}
+fleetPreflightPathFor ::
+    -- | @TRADER_FLEET_PREFLIGHT_BACKOFF_PATH@
+    Maybe FilePath ->
+    -- | @TRADER_STATE_DIR@
+    Maybe FilePath ->
+    -- | project root
+    FilePath ->
+    FilePath
+fleetPreflightPathFor mOverride mStateDir projectRoot =
+    case (nonBlank =<< mOverride, nonBlank =<< mStateDir) of
+        (Just path, _) -> path
+        (Nothing, Just dir) -> dir </> "fleet_preflight_backoff.json"
+        (Nothing, Nothing) -> defaultFleetPreflightPath projectRoot
+  where
+    nonBlank s = let t = dropWhile isSpace s in if null t then Nothing else Just (dropWhileEnd isSpace t)
 
 {- | Read the persisted gate, if any. Never throws.
 

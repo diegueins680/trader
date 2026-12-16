@@ -6,7 +6,8 @@ rotates bots. This gate decides how long the loop waits before it repeats that
 read after Binance rejects it:
 
   * auth and permanent errors pause for the circuit-open windows of
-    'BackoffPolicy', and the pause survives a restart with the same credentials;
+    'BackoffPolicy', and the pause survives a restart with the same credentials
+    (for no longer than that window);
   * a run of transient errors pauses for a growing, in-process delay
     ("Trader.App.TransientPreflightBackoff");
   * a successful read clears everything.
@@ -77,12 +78,17 @@ openFleetPreflightGate nowMs logLine store account backoffPolicy transientPolicy
     case persisted of
         Left err -> logGate gate ("ignoring the persisted pause (" ++ err ++ ").")
         Right mState ->
-            case clampFleetPreflight now (fromIntegral (bpAuthCircuitOpenSec backoffPolicy) * 1000) mState of
+            case clampFleetPreflight now (maybe 0 (restoreLimitMs backoffPolicy . fpsClass) mState) mState of
                 Just state
                     | fpsAccount state == account && fpsUntilMs state > now ->
                         pauseUntil gate now (fpsUntilMs state) (fpsClass state) "restored after restart"
                 _ -> pure ()
     pure gate
+
+-- | The longest pause a restart may restore: the window the class arms.
+restoreLimitMs :: BackoffPolicy -> ErrorClass -> Int64
+restoreLimitMs policy cls =
+    1000 * fromIntegral (if cls == ErrPermanent then bpPermanentOpenSec policy else bpAuthCircuitOpenSec policy)
 
 -- | Feed the outcome of one position scan to the gate.
 recordFleetPreflight :: FleetPreflightGate -> Either String a -> IO ()

@@ -13,7 +13,7 @@ import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.IO (hClose, openTempFile)
 
 import Trader.App.AutoStartBackoff (ErrorClass (..), defaultBackoffPolicy)
-import Trader.App.FleetPreflightBackoff (FleetPreflightStore (..))
+import Trader.App.FleetPreflightBackoff (FleetPreflightStore (..), fleetPreflightPathFor)
 import Trader.App.FleetPreflightGate
 import Trader.App.TransientPreflightBackoff (defaultTransientPreflightPolicy)
 
@@ -21,14 +21,17 @@ fleetPreflightGateSuite :: [(String, IO ())]
 fleetPreflightGateSuite =
     [ ("clock skew is transient, a rejected key is not", testClockSkewIsTransient)
     , ("an auth failure pauses for the auth window and survives a restart", testAuthSurvivesRestart)
+    , ("a permanent pause keeps its full window across a restart", testPermanentSurvivesRestart)
+    , ("the pause file follows the override, then the state directory", testPathResolution)
     , ("new credentials are tried at once after a restart", testNewAccountNotPaused)
     , ("a success clears the pause and its file", testSuccessClears)
     , ("only a run of transient failures pauses, and not across a restart", testTransientRun)
     , ("waiting ends exactly when the pause does", testWaitEnds)
     ]
 
-authError, skewError, unavailableError :: String
+authError, permanentError, skewError, unavailableError :: String
 authError = "futures/positionRisk HTTP 401: {\"code\":-2015,\"msg\":\"Invalid API-key, IP, or permissions for action\"}"
+permanentError = "futures/positionRisk HTTP 400: {\"code\":-1121,\"msg\":\"Invalid symbol.\"}"
 skewError = "futures/positionRisk HTTP 400: {\"code\":-1021,\"msg\":\"Timestamp for this request is outside of the recvWindow.\"}"
 unavailableError = "futures/positionRisk HTTP 503: Service Unavailable"
 
@@ -79,6 +82,22 @@ testAuthSurvivesRestart = withStore $ \clock store -> do
     open clock store "a" >>= expectRemaining "restored" 3000000
     writeIORef clock (start + 3600000)
     open clock store "a" >>= expectRemaining "expired" 0
+
+testPermanentSurvivesRestart :: IO ()
+testPermanentSurvivesRestart = withStore $ \clock store -> do
+    expectEq "permanent class" ErrPermanent (fleetPreflightErrorClass permanentError)
+    gate <- open clock store "a"
+    failWith gate permanentError
+    expectRemaining "armed" 21600000 gate
+    writeIORef clock (start + 600000)
+    open clock store "a" >>= expectRemaining "restored in full" 21000000
+
+testPathResolution :: IO ()
+testPathResolution = do
+    expectEq "override" "/x/p.json" (fleetPreflightPathFor (Just "/x/p.json") (Just "/state") "/repo")
+    expectEq "state dir" "/state/fleet_preflight_backoff.json" (fleetPreflightPathFor Nothing (Just "/state") "/repo")
+    expectEq "blank override" "/state/fleet_preflight_backoff.json" (fleetPreflightPathFor (Just " ") (Just "/state") "/repo")
+    expectEq "project" "/repo/.tmp/trader/fleet_preflight_backoff.json" (fleetPreflightPathFor Nothing Nothing "/repo")
 
 testNewAccountNotPaused :: IO ()
 testNewAccountNotPaused = withStore $ \clock store -> do
