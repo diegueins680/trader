@@ -125,6 +125,15 @@ import Trader.App.BacktestGate (BacktestFailure (..), BacktestGate, btTimeoutSec
 import Trader.App.BinanceProbe (BinanceErrorInfo (..), binanceAuthFailureFromMessage, binanceTradeTestConfirmsAuth, parseBinanceError)
 import Trader.App.Csv (loadCsvPriceSeries)
 import Trader.App.Env (canonicalizeUuidEnvValues, getBuildCommit, loadEnvFile, traderVersion)
+import Trader.App.FleetPreflightBackoff (
+    FleetPreflightState (..),
+    FleetPreflightStore (..),
+    clampFleetPreflight,
+    clearFleetPreflightFile,
+    defaultFleetPreflightPath,
+    readFleetPreflightFile,
+    writeFleetPreflightFile,
+ )
 import Trader.App.GracefulShutdown (
     DrainController,
     ShutdownPhase (..),
@@ -180,6 +189,12 @@ import Trader.App.Runtime (
     splitEnvList,
     tenantKeyFromBinanceKeys,
     tenantKeyFromCoinbaseKeys,
+ )
+import Trader.App.TransientPreflightBackoff (
+    TransientPreflightAdvice (..),
+    TransientPreflightPolicy (..),
+    adviseTransientPreflight,
+    defaultTransientPreflightPolicy,
  )
 import Trader.App.WorkerPublication (WorkerPlan (..), publishWorker)
 import Trader.Binance (
@@ -9552,6 +9567,34 @@ autoStartBackoffPolicyFromEnv = do
             , bpPermanentOpenSec = permanent
             }
 
+{- | Environment-tunable transient-preflight gate policy (engineering
+review 2026-12-14). The defaults come from
+'defaultTransientPreflightPolicy'. These knobs exist so operators can
+shorten the arm window during a transient-outage incident without
+redeploying, or lift the threshold during a known noisy-provider
+window. Bounds mirror the existing 'autoStartBackoffPolicyFromEnv'
+env-parse style.
+-}
+autoStartTransientPreflightPolicyFromEnv :: IO TransientPreflightPolicy
+autoStartTransientPreflightPolicyFromEnv = do
+    threshold <-
+        readBoundedIntEnv
+            "TRADER_BOT_AUTOSTART_TRANSIENT_PREFLIGHT_THRESHOLD"
+            1
+            200
+            (tppbThreshold defaultTransientPreflightPolicy)
+    initial <-
+        readBoundedIntEnv
+            "TRADER_BOT_AUTOSTART_TRANSIENT_PREFLIGHT_INITIAL_SEC"
+            1
+            3600
+            (tppbInitialDelaySec defaultTransientPreflightPolicy)
+    pure
+        defaultTransientPreflightPolicy
+            { tppbThreshold = threshold
+            , tppbInitialDelaySec = initial
+            }
+
 {- | Global auth-circuit policy: how many distinct auth-failed symbols trip the
 pause, and how long the pause holds before the loop reprobes.
 -}
@@ -10985,6 +11028,100 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                         backoffRef <- newIORef (HM.empty :: HM.HashMap String SymbolBackoff)
                         circuitWarnRef <- newIORef Nothing
                         skippedWarnRef <- newIORef HM.empty
+                        -- Fleet-preflight backoff (engineering review 2026-12-12):
+                        -- 'resolveOrphanOpenPositionActions' is an unconditional
+                        -- call to Binance 'futures/positionRisk' once per
+                        -- 'TRADER_BOT_COMBOS_POLL_SEC' (30 s). When the account
+                        -- returns @-2015@ (bad key / IP / permissions) the per-symbol
+                        -- backoff below never runs — the preflight error short-
+                        -- circuits before any symbol is dispatched — so the loop
+                        -- hammered the venue at the full poll cadence forever.
+                        -- This IORef carries the next-allowed timestamp for the
+                        -- fleet preflight itself; an auth or permanent failure
+                        -- parks the whole cycle for the configured circuit-open
+                        -- window. Transient failures still retry at the regular
+                        -- poll cadence (the preflight error is expected to heal on
+                        -- its own) and a success clears the cell.
+                        fleetPreflightBackoffRef <- newIORef (Nothing :: Maybe (Int64, ErrorClass))
+                        fleetPreflightSkipLogRef <- newIORef (Nothing :: Maybe (ErrorClass, Int64))
+                        -- Transient-preflight gate (engineering review 2026-12-14):
+                        -- counts consecutive ErrTransient / ErrUnknown preflight failures
+                        -- and arms the in-memory 'fleetPreflightBackoffRef' once the
+                        -- consecutive count reaches 'tppbThreshold' (default 5). This
+                        -- closes a residual failure mode left open by yesterday's shipset:
+                        -- a prolonged transient outage (stuck DNS, sustained 5xx, 429
+                        -- pressure) would otherwise sit at the 30s poll cadence forever.
+                        -- The counter is in-process only by design; see
+                        -- 'Trader.App.TransientPreflightBackoff' Haddock for why.
+                        transientPreflightPolicy <- autoStartTransientPreflightPolicyFromEnv
+                        transientPreflightCounterRef <- newIORef (0 :: Int)
+                        transientPreflightArmLogRef <- newIORef (Nothing :: Maybe (Int, Int64))
+                        -- Engineering review 2026-12-13: hydrate the in-memory
+                        -- fleet-preflight gate from a persistent file so process
+                        -- restarts (launchd 'KeepAlive=true' plus ThrottleInterval=30,
+                        -- or any dev rebuild) do not reset the gate and pay one
+                        -- avoidable preflight 'futures/positionRisk' request per
+                        -- restart. Observed today: 13 restarts, 13 extra requests.
+                        -- The file is created / updated when the gate arms on an
+                        -- ErrAuth/ErrPermanent, and removed when a successful
+                        -- preflight clears the gate (or an operator fixes keys).
+                        fleetPreflightProjectRoot <- getCurrentDirectory
+                        fleetPreflightPathOverride <- lookupEnv "TRADER_FLEET_PREFLIGHT_BACKOFF_PATH"
+                        let fleetPreflightStore =
+                                FleetPreflightStore
+                                    { fpsPath =
+                                        fromMaybe
+                                            (defaultFleetPreflightPath fleetPreflightProjectRoot)
+                                            fleetPreflightPathOverride
+                                    }
+                            fleetPreflightMaxOpenMs =
+                                fromIntegral (bpAuthCircuitOpenSec backoffPolicy) * 1000
+                        hydratedPreflight <- do
+                            readResult <- readFleetPreflightFile fleetPreflightStore
+                            case readResult of
+                                Left err -> do
+                                    putStrLn
+                                        ( "Live bot auto-start fleet preflight backoff: ignoring persisted gate ("
+                                            ++ err
+                                            ++ "); clearing file."
+                                        )
+                                    _ <- clearFleetPreflightFile fleetPreflightStore
+                                    pure Nothing
+                                Right mState -> do
+                                    nowMs <- getTimestampMs
+                                    let clamped =
+                                            clampFleetPreflight
+                                                nowMs
+                                                fleetPreflightMaxOpenMs
+                                                mState
+                                    case (mState, clamped) of
+                                        (Just orig, Nothing) -> do
+                                            putStrLn
+                                                ( "Live bot auto-start fleet preflight backoff: persisted gate is stale (class="
+                                                    ++ errorClassDescription (fpsClass orig)
+                                                    ++ ", untilMs="
+                                                    ++ show (fpsUntilMs orig)
+                                                    ++ "); clearing file."
+                                                )
+                                            _ <- clearFleetPreflightFile fleetPreflightStore
+                                            pure Nothing
+                                        (Just _, Just s') -> do
+                                            let waitSec = max 0 ((fpsUntilMs s' - nowMs) `div` 1000)
+                                            putStrLn
+                                                ( "Live bot auto-start fleet preflight backoff: hydrated from persisted gate (class="
+                                                    ++ errorClassDescription (fpsClass s')
+                                                    ++ "); skipping preflight for ~"
+                                                    ++ show waitSec
+                                                    ++ "s; no Binance futures/positionRisk request will be sent until then."
+                                                )
+                                            pure (Just s')
+                                        _ -> pure Nothing
+                        case hydratedPreflight of
+                            Just s ->
+                                writeIORef
+                                    fleetPreflightBackoffRef
+                                    (Just (fpsUntilMs s, fpsClass s))
+                            Nothing -> pure ()
                         let formatList xs =
                                 if null xs
                                     then "none"
@@ -11353,6 +11490,39 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                                         if startupPhase
                                             then topComboStartupBotCount
                                             else topComboBotCount
+                                -- Fleet-preflight backoff gate: if a prior cycle got an auth
+                                -- or permanent failure on 'futures/positionRisk' and the next-
+                                -- allowed timestamp has not passed, skip this whole cycle. The
+                                -- rest of the body (orphan scan, portfolio selection, per-symbol
+                                -- start) depends on the preflight succeeding, so there is nothing
+                                -- useful to do until the circuit-open window elapses or the
+                                -- operator rotates credentials. The snapshot stays NotReady so
+                                -- callers that depend on 'recoveryReadyRef' do not see stale data.
+                                nowPreflight <- getTimestampMs
+                                mFleetBackoff <- readIORef fleetPreflightBackoffRef
+                                let fleetSkip = case mFleetBackoff of
+                                        Just (nextMs, _) -> nowPreflight < nextMs
+                                        Nothing -> False
+                                if fleetSkip
+                                    then do
+                                        case mFleetBackoff of
+                                            Just (nextMs, cls) -> do
+                                                prev <- readIORef fleetPreflightSkipLogRef
+                                                when (prev /= Just (cls, nextMs)) $ do
+                                                    writeIORef fleetPreflightSkipLogRef (Just (cls, nextMs))
+                                                    let waitSec = max 0 ((nextMs - nowPreflight) `div` 1000)
+                                                    putStrLn
+                                                        ( "Live bot auto-start fleet preflight backoff: skipping cycle for ~"
+                                                            ++ show waitSec
+                                                            ++ "s ("
+                                                            ++ errorClassDescription cls
+                                                            ++ "); no Binance futures/positionRisk request will be sent until then."
+                                                        )
+                                            Nothing -> pure ()
+                                        sleepSec pollSec
+                                        loop
+                                    else doLoopBody startupPhase topComboTargetCount
+                            doLoopBody startupPhase topComboTargetCount = do
                                 -- The runtime snapshot, its epoch and the in-flight manual trade count are read together
                                 -- under the runtime lock; a trade in flight may change inventory after the venue read.
                                 (mrt, scanEpoch, manualInFlightAtScan) <-
@@ -11373,12 +11543,118 @@ botAutoStartLoop mOps metrics mJournal mWebhook mBotStateDir topCombosStore limi
                                         , bsTradeEnabled (bsrSettings rt)
                                         ]
                                 case orphanActionsOrErr of
-                                    Left err ->
+                                    Left err -> do
                                         logChanged
                                             orphanScanWarnRef
                                             (normalizeAutoStartErrorMessage err)
                                             ("Live bot auto-start blocked: unable to inspect existing Binance positions before starting or rotating bots: " ++ err)
-                                    Right _ -> writeIORef orphanScanWarnRef Nothing
+                                        -- Arm the fleet-preflight backoff for auth / permanent
+                                        -- failures so the loop stops hammering Binance every
+                                        -- poll cycle; transient failures leave it unset and the
+                                        -- regular 30 s cadence resumes next loop.
+                                        --
+                                        -- Engineering review 2026-12-13: also persist the
+                                        -- armed gate to disk so a process restart does not
+                                        -- pay one extra preflight request before the gate
+                                        -- re-arms itself. A disk write error is logged but
+                                        -- never fatal.
+                                        let cls = classifyAutoStartError err
+                                            persistArmed untilMs cls' = do
+                                                writeIORef fleetPreflightBackoffRef (Just (untilMs, cls'))
+                                                persistResult <-
+                                                    writeFleetPreflightFile
+                                                        fleetPreflightStore
+                                                        FleetPreflightState
+                                                            { fpsClass = cls'
+                                                            , fpsUntilMs = untilMs
+                                                            }
+                                                case persistResult of
+                                                    Left pErr ->
+                                                        putStrLn
+                                                            ( "Live bot auto-start fleet preflight backoff: failed to persist gate ("
+                                                                ++ pErr
+                                                                ++ "); in-memory gate still armed for this process."
+                                                            )
+                                                    Right _ -> pure ()
+                                        case cls of
+                                            ErrAuth -> do
+                                                nowMs <- getTimestampMs
+                                                let openMs = fromIntegral (bpAuthCircuitOpenSec backoffPolicy) * 1000
+                                                persistArmed (nowMs + openMs) cls
+                                                -- The auth path has its own arm; the transient
+                                                -- counter is reset so a later transient-after-auth
+                                                -- sequence starts counting from zero (see
+                                                -- 'adviseTransientPreflight' invariants).
+                                                writeIORef transientPreflightCounterRef 0
+                                                writeIORef transientPreflightArmLogRef Nothing
+                                            ErrPermanent -> do
+                                                nowMs <- getTimestampMs
+                                                let openMs = fromIntegral (bpPermanentOpenSec backoffPolicy) * 1000
+                                                persistArmed (nowMs + openMs) cls
+                                                writeIORef transientPreflightCounterRef 0
+                                                writeIORef transientPreflightArmLogRef Nothing
+                                            _ -> do
+                                                -- Transient / Unknown: feed the consecutive-failure
+                                                -- counter and, if the threshold is reached, arm the
+                                                -- in-memory gate for a geometric backoff window.
+                                                -- No file write: transient classes are
+                                                -- restart-ephemeral by design (yesterday's
+                                                -- FleetPreflightBackoff decoder refuses them).
+                                                nowMs <- getTimestampMs
+                                                prevCounter <- readIORef transientPreflightCounterRef
+                                                let advice =
+                                                        adviseTransientPreflight
+                                                            backoffPolicy
+                                                            transientPreflightPolicy
+                                                            nowMs
+                                                            prevCounter
+                                                            (Just cls)
+                                                writeIORef
+                                                    transientPreflightCounterRef
+                                                    (tpaCounter advice)
+                                                case tpaArmUntilMs advice of
+                                                    Just (untilMs, cls') -> do
+                                                        writeIORef
+                                                            fleetPreflightBackoffRef
+                                                            (Just (untilMs, cls'))
+                                                        prevLog <-
+                                                            readIORef transientPreflightArmLogRef
+                                                        let nextKey = (tpaCounter advice, untilMs)
+                                                        when (prevLog /= Just nextKey) $ do
+                                                            writeIORef
+                                                                transientPreflightArmLogRef
+                                                                (Just nextKey)
+                                                            let waitSec = max 0 ((untilMs - nowMs) `div` 1000)
+                                                            putStrLn
+                                                                ( "Live bot auto-start fleet preflight backoff: transient-preflight gate armed after "
+                                                                    ++ show (tpaCounter advice)
+                                                                    ++ " consecutive transient failures; skipping preflight for ~"
+                                                                    ++ show waitSec
+                                                                    ++ "s ("
+                                                                    ++ errorClassDescription cls'
+                                                                    ++ ")."
+                                                                )
+                                                    Nothing -> pure ()
+                                    Right _ -> do
+                                        writeIORef orphanScanWarnRef Nothing
+                                        -- Successful preflight clears any armed backoff (keys
+                                        -- or IP allow-list were repaired) so the next cycle runs
+                                        -- the full workload at the normal cadence. Also remove
+                                        -- the persistence file so a later restart does not
+                                        -- hydrate a stale sentinel.
+                                        writeIORef fleetPreflightBackoffRef Nothing
+                                        writeIORef fleetPreflightSkipLogRef Nothing
+                                        writeIORef transientPreflightCounterRef 0
+                                        writeIORef transientPreflightArmLogRef Nothing
+                                        clearResult <- clearFleetPreflightFile fleetPreflightStore
+                                        case clearResult of
+                                            Left cErr ->
+                                                putStrLn
+                                                    ( "Live bot auto-start fleet preflight backoff: failed to clear persisted gate file ("
+                                                        ++ cErr
+                                                        ++ "); file may be orphaned."
+                                                    )
+                                            Right _ -> pure ()
                                 when (bsTradeEnabled settings) $ do
                                     scannedAtMs <- getTimestampMs
                                     writeIORef recoveryReadyRef $

@@ -457,6 +457,7 @@ import Trader.Test.BacktestGate (backtestGateSuite)
 import Trader.Test.BinanceProbe (binanceProbeSuite)
 import Trader.Test.Cors (corsSuite)
 import Trader.Test.DrainPool (drainPoolSuite)
+import Trader.Test.FleetPreflightBackoff (fleetPreflightBackoffSuite)
 import Trader.Test.FormalVerification (formalVerificationSuite)
 import Trader.Test.GracefulShutdown (gracefulShutdownSuite, workerRegistrySuite)
 import Trader.Test.LiveRole (liveRoleSuite)
@@ -471,6 +472,7 @@ import Trader.Test.ResearchPolicy (runResearchPolicyTests)
 import Trader.Test.Revenue (revenueSuite)
 import Trader.Test.TechnicalAnalysis (runTechnicalAnalysisTests)
 import Trader.Test.TradeLogRiskState (tradeLogRiskStateSuite)
+import Trader.Test.TransientPreflightBackoff (transientPreflightBackoffSuite)
 import Trader.Test.WorkerPublication (workerPublicationSuite)
 import Trader.ThresholdCalibration (
     CalibrationMethod (..),
@@ -963,6 +965,8 @@ main = do
     runSuite "neuralGovernorRollout" neuralGovernorRolloutSuite
     runSuite "binanceProbe" binanceProbeSuite
     runSuite "autoStartBackoff" autoStartBackoffSuite
+    runSuite "fleetPreflightBackoff" fleetPreflightBackoffSuite
+    runSuite "transientPreflightBackoff" transientPreflightBackoffSuite
     runSuite "revenue" revenueSuite
 
 runSuite :: String -> [(String, IO ())] -> IO ()
