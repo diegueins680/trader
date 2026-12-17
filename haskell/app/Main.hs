@@ -10310,6 +10310,10 @@ topComboDeployableOverrideEvidenceEligible combo =
             -- construction and a pin above the ceiling never trades.
             && not (topComboMinEdgeBelowFloorWithConfig (AdoptionEvidenceConfig adoptionMinEdgeFloor adoptionMinTradeCount adoptionMinWalkForwardSharpeMean adoptionMaxWalkForwardSharpeStd) combo)
             && comboOpenThresholdWithinAdoptionCeiling (tcOpenThreshold combo)
+            -- Nor the intrabar-fill gate: take-profit-first evidence assumes the
+            -- favourable ordering whenever a bar touches both levels, so a pin
+            -- backtested that way has no conservative evidence to trade on.
+            && topComboIntrabarFillConservative combo
     storedTier = do
         processing <- tcProcessing combo
         KM.lookup "tier" processing >>= AT.parseMaybe parseJSON
