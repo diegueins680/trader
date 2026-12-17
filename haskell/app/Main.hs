@@ -6502,6 +6502,11 @@ data BotController = BotController
     --     A starting bot is invisible to 'botGetStates', so without this a second
     --     start or a candle entry would not count the first bot's filled entry.
     --     Written under 'bcEntryLock'; removed when the bot publishes or its start fails.
+    , bcRestingEntryExposure :: IORef [(TenantKey, String, Double)]
+    -- ^ Signed exposure of candle entries whose post-only order is resting with
+    --     'bcEntryLock' released. The bot's published state does not show the
+    --     entry yet, so the other bots count this instead. Written before the lock
+    --     is released and removed once it is taken back, before the bot publishes.
     , bcEntryLock :: MVar ()
     -- ^ Serialises each bot's read-peers -> decide -> order -> publish sequence (not its reconcile or model updates).
     --     Fleet exposure limits are checked against the other bots' published
@@ -7171,7 +7176,7 @@ botFeatureInputs st =
                 (Just (botVolumes st))
 
 newBotController :: DrainController -> IO BotController
-newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newIORef Nothing <*> newIORef [] <*> newMVar ()
+newBotController drain = BotController <$> newMVar HM.empty <*> newManualTradeClaims <*> newMVar HM.empty <*> newIORef 0 <*> newIORef 0 <*> pure drain <*> newIORef Nothing <*> newIORef [] <*> newIORef [] <*> newMVar ()
 
 emptyBotAdjustments :: BotAdjustments
 emptyBotAdjustments = BotAdjustments 0 0 0 0
@@ -11797,10 +11802,14 @@ worstCaseNetExposure :: Double -> [Double] -> Double
 worstCaseNetExposure net reservations =
     max (abs (net + sum (filter (> 0) reservations))) (abs (net + sum (filter (< 0) reservations)))
 
--- | Signed startup entries (symbol, size) of bots that are not published yet.
+{- | Signed entries (symbol, size) that the bots' published states do not show yet:
+startup entries of bots that are not published, and candle entries whose
+post-only order is resting with the fleet entry lock released.
+-}
 botStartupReservations :: BotController -> TenantKey -> IO [(String, Double)]
 botStartupReservations ctrl tenantKey = do
     reservations <- readIORef (bcStartupExposure ctrl)
+    resting <- readIORef (bcRestingEntryExposure ctrl)
     mrt <- readMVar (bcRuntime ctrl)
     -- Only a bot that is still starting holds a reservation: once published its
     -- state carries the exposure, and a cancelled start no longer has an entry.
@@ -11808,7 +11817,10 @@ botStartupReservations ctrl tenantKey = do
             case HM.lookup tenantKey mrt >>= HM.lookup sym of
                 Just (BotStarting _) -> True
                 _ -> False
-    pure [(sym, size) | (tenant, sym, size) <- reservations, tenant == tenantKey, starting sym]
+    pure
+        ( [(sym, size) | (tenant, sym, size) <- reservations, tenant == tenantKey, starting sym]
+            ++ [(sym, size) | (tenant, sym, size) <- resting, tenant == tenantKey]
+        )
 
 -- | Drop a bot's startup reservation: it is published (its state now carries the exposure) or its start failed.
 clearStartupReservedExposure :: BotController -> TenantKey -> String -> IO ()
@@ -11826,6 +11838,11 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
         if tradeEnabled
             then do
                 ensureBinanceKeysPresent env
+                -- A candle entry's post-only order rests for minutes; a restart in that
+                -- window (a deploy) leaves it on the book, where it could fill against a
+                -- bot that does not know it. Cancel it before the position is read.
+                when (beMarket env == MarketFutures) $
+                    void (trySync (cancelFuturesOpenOrdersByClientPrefix env sym "trader_mkr_") :: IO (Either SomeException Int))
                 pos <- fetchBotAccountPos args env sym
                 if pos /= 0 && not (bsAdoptExistingPosition settings)
                     then
@@ -12243,8 +12260,8 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
                             else
                                 if startPos0 == 0 && desiredPosSignal /= 0
                                     then -- A fresh entry at startup obeys the same fleet exposure ceiling as a candle entry.
-                                        segGuardedEntry startupEntryGuard desiredPosSignal entrySize (placeIfEnabled drain args settings latestOrder env sym)
-                                    else Just <$> placeIfEnabled drain args settings latestOrder env sym
+                                        segGuardedEntry startupEntryGuard desiredPosSignal entrySize (placeIfEnabled drain args settings latestOrder env sym MakerRestLocked)
+                                    else Just <$> placeIfEnabled drain args settings latestOrder env sym MakerRestLocked
 
     let qtyEps = 1e-9
         isPositiveQty q = q > qtyEps
@@ -15823,10 +15840,22 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
         -- Exposure the exchange reconcile found is published under the lock
         -- at once, so other bots count it while this candle's unlocked work runs.
         publishReconciled st' = withMVar lock (\_ -> publish st')
+        -- A post-only entry rests for minutes; holding the fleet lock that long
+        -- would stall every other bot's candle, exits included. The entry is
+        -- reserved first, so the bots that run meanwhile count it against the
+        -- fleet caps, and the lock is taken back before this candle publishes.
+        restingTenant = botTenantKey st
+        restingSym = normalizeSymbol (botSymbol st)
+        clearResting =
+            atomicModifyIORef' (bcRestingEntryExposure ctrl) (\rs -> ([x | x@(t, sym, _) <- rs, t /= restingTenant || sym /= restingSym], ()))
+        reserveResting signedExposure =
+            atomicModifyIORef' (bcRestingEntryExposure ctrl) (\rs -> ((restingTenant, restingSym, signedExposure) : rs, ()))
+        restOutsideLock signedExposure =
+            bracket_ (reserveResting signedExposure >> release) (acquire `finally` clearResting)
     r <-
         if draining
             then pure (Right st)
-            else trySync (botApplyKline acquire publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st k >>= published) `finally` release :: IO (Either SomeException BotState)
+            else trySync (botApplyKline acquire restOutsideLock publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st k >>= published) `finally` release :: IO (Either SomeException BotState)
     case r of
         Right st' -> pure st'
         Left ex -> do
@@ -15834,10 +15863,11 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
             pure st{botError = Just (show ex), botUpdatedAtMs = now, botLastOpenTime = kOpenTime k}
 
 {- | Applies one closed candle; @acquireEntryLock@ is run once, just before the other bots' exposure is read,
+@restOutsideEntryLock@ runs a resting post-only entry with that lock released and the entry reserved,
 and @publishReconciled@ publishes a position or size the exchange reconcile changed (see 'botApplyKlineSafe').
 -}
-botApplyKline :: IO () -> (BotState -> IO ()) -> Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
-botApplyKline acquireEntryLock publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
+botApplyKline :: IO () -> (Double -> IO ApiOrderResult -> IO ApiOrderResult) -> (BotState -> IO ()) -> Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
+botApplyKline acquireEntryLock restOutsideEntryLock publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
     now <- getTimestampMs
     (st, exchangeCloseEq) <- reconcileBotPositionWithExchange mOps mJournal now st0 k
     let signedExposure s = fromIntegral (vectorLastOr 0 (botPositions s)) * botStateOpenExposure s :: Double
@@ -16899,7 +16929,7 @@ botApplyKline acquireEntryLock publishReconciled mOps metrics mJournal mWebhook 
                         o <-
                             if argPositioning args == LongShort && closeOnlySwitch
                                 then placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st)
-                                else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st)
+                                else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) (MakerRestReleased (restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize)))
                         let opSide =
                                 if desiredPosWanted > prevPos
                                     then "BUY"
@@ -17438,12 +17468,12 @@ botApplyKline acquireEntryLock publishReconciled mOps metrics mJournal mWebhook 
     triggerTopCombosBacktestOnCandle topCombosCtx
     pure stOut
 
-placeIfEnabled :: DrainController -> Args -> BotSettings -> LatestSignal -> BinanceEnv -> String -> IO ApiOrderResult
-placeIfEnabled drain args settings sig env sym =
+placeIfEnabled :: DrainController -> Args -> BotSettings -> LatestSignal -> BinanceEnv -> String -> MakerRest -> IO ApiOrderResult
+placeIfEnabled drain args settings sig env sym makerRest =
     refuseWhileDraining drain sym $
         if not (bsTradeEnabled settings)
             then pure (noOrderResult "Paper mode: no order sent."){aorSymbol = Just sym}
-            else placeOrderForSignalBot args sym sig env (bsProtectionOrders settings)
+            else placeOrderForSignalBot args sym sig env (bsProtectionOrders settings) makerRest
 
 {- | A bot makes no new order decision once the server drains: positions carry
 over to adoption after restart. A decision already in flight completes,
@@ -17473,7 +17503,7 @@ placeBotCloseOrder args sym sig env manageProtection =
     -- orders, so enabling management here only arms the cancel.
     let args' = args{argPositioning = LongFlat}
         sig' = sig{lsChosenDir = Just (-1)}
-     in placeOrderForSignalEx args' sym sig' env Nothing manageProtection
+     in placeOrderForSignalEx args' sym sig' env Nothing manageProtection MakerRestLocked
 
 data BotStartupEnvPreset = BotStartupEnvPreset
     { bsepArgs :: !Args
@@ -30314,15 +30344,42 @@ entryScaleForSignal args market sig =
                 _ -> min 1 s2
      in scaleOrderSize (max 0 (s3 * lstmScale))
 
+{- | How a futures post-only entry waits for its fill. 'MakerRestLocked' waits
+with the caller's locks still held (a startup entry holds the fleet entry
+lock; a manual trade holds an HTTP request), so the rest is capped at
+'makerLockedRestCapSec'. 'MakerRestReleased' runs the wait, and the market
+fallback after it, inside the given action, which releases the fleet entry
+lock for the duration; the rest may then run the configured
+@--execution-maker-timeout-sec@, up to a quarter of the bar interval so the
+bot never sleeps through its own next candle.
+-}
+data MakerRest
+    = MakerRestLocked
+    | MakerRestReleased (IO ApiOrderResult -> IO ApiOrderResult)
+
+-- | Longest post-only rest while the caller's locks stay held (the pre-release default).
+makerLockedRestCapSec :: Double
+makerLockedRestCapSec = 3
+
+{- | Seconds a post-only entry rests before it is cancelled: the configured timeout,
+capped at 'makerLockedRestCapSec' while locks are held, or else at a quarter of
+the bar interval (never below the locked cap).
+-}
+makerRestSeconds :: Double -> Maybe Int -> Bool -> Double
+makerRestSeconds configured mIntervalSec released =
+    let wanted = max 0 configured
+        barCap = maybe makerLockedRestCapSec (\sec -> max makerLockedRestCapSec (fromIntegral sec / 4)) mIntervalSec
+     in if released then min wanted barCap else min wanted makerLockedRestCapSec
+
 placeOrderForSignal :: Args -> String -> LatestSignal -> BinanceEnv -> IO ApiOrderResult
 placeOrderForSignal args sym sig env =
-    placeOrderForSignalEx args sym sig env Nothing True
+    placeOrderForSignalEx args sym sig env Nothing True MakerRestLocked
 
-placeOrderForSignalBot :: Args -> String -> LatestSignal -> BinanceEnv -> Bool -> IO ApiOrderResult
+placeOrderForSignalBot :: Args -> String -> LatestSignal -> BinanceEnv -> Bool -> MakerRest -> IO ApiOrderResult
 placeOrderForSignalBot args sym sig env = placeOrderForSignalEx args sym sig env Nothing
 
-placeOrderForSignalEx :: Args -> String -> LatestSignal -> BinanceEnv -> Maybe String -> Bool -> IO ApiOrderResult
-placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOrders = do
+placeOrderForSignalEx :: Args -> String -> LatestSignal -> BinanceEnv -> Maybe String -> Bool -> MakerRest -> IO ApiOrderResult
+placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOrders makerRest = do
     case (beApiKey env, beApiSecret env) of
         (Nothing, _) -> noOrder "No order: missing Binance API key."
         (_, Nothing) -> noOrder "No order: missing Binance API secret."
@@ -30452,6 +30509,20 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
 
     makerTimeoutUs :: Int
     makerTimeoutUs = max 0 (floor (max 0 (argExecutionMakerTimeoutSec args) * 1000000))
+
+    -- The futures post-only rest: see 'MakerRest'.
+    postOnlyRestUs :: Int
+    postOnlyRestUs =
+        let released = case makerRest of
+                MakerRestReleased _ -> True
+                MakerRestLocked -> False
+         in floor (makerRestSeconds (argExecutionMakerTimeoutSec args) (parseIntervalSeconds (argInterval args)) released * 1000000)
+
+    restWith :: IO ApiOrderResult -> IO ApiOrderResult
+    restWith =
+        case makerRest of
+            MakerRestReleased run -> run
+            MakerRestLocked -> id
 
     makerPollUs :: Int
     makerPollUs = max 1000 (argExecutionMakerPollMs args * 1000)
@@ -30711,7 +30782,7 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                                         then resultFrom mInfo "Maker order partially filled before terminal status."
                                                         else fallback ("ended " ++ s ++ " unfilled")
                                             _ ->
-                                                if floor ((nowT - start) * 1000000) >= (makerTimeoutUs :: Int)
+                                                if floor ((nowT - start) * 1000000) >= (postOnlyRestUs :: Int)
                                                     then settle makerSettleAttempts mInfo
                                                     else threadDelay makerPollUs >> poll
                                 poll
@@ -30737,7 +30808,8 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                 let mInfo0 = decodeOrderInfo body
                                 if statusOf mInfo0 == Just "expired" && filledOf mInfo0 <= 0
                                     then fallback "would cross the book"
-                                    else pollFrom mInfo0
+                                    else -- If the rest is interrupted (the bot is stopped), take the order off the book.
+                                        restWith (pollFrom mInfo0 `onException` uninterruptibleMask_ (void (trySync (cancelFuturesOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString))))
 
     sendMarketOrder :: String -> OrderSide -> Maybe Double -> Maybe Double -> Maybe Bool -> IO ApiOrderResult
     sendMarketOrder = sendMarketOrderWithClientOrderId clientOrderId
