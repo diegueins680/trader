@@ -222,6 +222,7 @@ import Trader.Optimizer.Optimize (
     qualityPresetBudget,
     qualityPresetCeiling,
     qualityPresetWeightFloor,
+    trialIntrabarFill,
     wfEvaluatedFolds,
     wfSharpeTrialsHaircut,
  )
@@ -10078,6 +10079,15 @@ testWfSharpeTrialsHaircutProperties = do
     let eps = 1e-9
         near a b = abs (a - b) < eps
     assert "haircut is zero for a single trial" (near (wfSharpeTrialsHaircut 1.0 1 5 0.8) 0)
+    assert
+        "a trial bred from a take-profit-first parent runs stop-first when the sampling probability is 0"
+        ( trialIntrabarFill 0 "take-profit-first" == "stop-first"
+            && trialIntrabarFill 0 "stop-first" == "stop-first"
+            && trialIntrabarFill (-1) "take-profit-first" == "stop-first"
+        )
+    assert
+        "a positive take-profit-first probability keeps the inherited fill rule"
+        (trialIntrabarFill 0.3 "take-profit-first" == "take-profit-first" && trialIntrabarFill 0.3 "stop-first" == "stop-first")
     assert "haircut is zero when disabled (scale 0)" (near (wfSharpeTrialsHaircut 0 300 5 0.8) 0)
     assert "haircut is zero without fold dispersion" (near (wfSharpeTrialsHaircut 1.0 300 5 0) 0)
     assert "haircut is never negative" (wfSharpeTrialsHaircut 1.0 300 5 0.8 >= 0)
