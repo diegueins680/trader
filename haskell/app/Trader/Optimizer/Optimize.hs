@@ -51,6 +51,7 @@ module Trader.Optimizer.Optimize (
     qualityPresetWeightFloor,
     readOptimizerRecordsSummary,
     runOptimizer,
+    trialIntrabarFill,
     sampleTakeProfitPartial,
 ) where
 
@@ -7050,10 +7051,11 @@ runOptimizer args0 = do
                                                                                                                 (params0, rng1) = perturbTrialParams barsMin barsMax scaleDouble scaleInt base rng
                                                                                                              in (params0, rng1, "survivor-perturb")
                                                                                 (paramsGuided, _, guided) = applyOptimizerCorrelationGuidance correlationGuidance params0 guidanceRng
-                                                                                (params, transformedLabel) =
+                                                                                (paramsTransformed, transformedLabel) =
                                                                                     case mTransform of
                                                                                         Nothing -> (paramsGuided, Nothing)
                                                                                         Just (label, transform) -> (normalizeTrialParams (transform paramsGuided), Just label)
+                                                                                params = paramsTransformed{tpIntrabarFill = trialIntrabarFill pIntrabarTakeProfitFirst (tpIntrabarFill paramsTransformed)}
                                                                                 originGuided = if guided then origin0 ++ "+correlation-guidance" else origin0
                                                                                 originTransformed = maybe originGuided (\label -> originGuided ++ "+" ++ label) transformedLabel
                                                                                 origin = if isJust mPerturbScale then originTransformed ++ "+cma-local" else originTransformed
@@ -8100,6 +8102,17 @@ pickParentPair rankBias parents rng0 =
                 pi' = fromMaybe p0 (listToMaybe (drop i parents))
                 pj' = fromMaybe p1 (listToMaybe (drop j' parents))
              in Just ((pi', pj'), rng2)
+
+{- | The intrabar fill rule a trial runs with. Fresh samples draw it with the
+@--p-intrabar-take-profit-first@ probability, but survivor crossover, perturbation
+and board priors copy it from a parent. With the probability at 0 every trial is
+stop-first whatever its origin, so take-profit-first parents on the board cannot
+breed take-profit-first children that adoption and pinning would refuse.
+-}
+trialIntrabarFill :: Double -> String -> String
+trialIntrabarFill pTakeProfitFirst inherited
+    | pTakeProfitFirst <= 0 = "stop-first"
+    | otherwise = inherited
 
 crossoverTrialParams :: TrialParams -> TrialParams -> Rng -> (TrialParams, Rng)
 crossoverTrialParams a b rng0 =

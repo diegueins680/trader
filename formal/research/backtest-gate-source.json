@@ -7,7 +7,7 @@
     "haskell/app/Main.hs": "280b2dcaa888fa0cb3b9af9d6726232783f6bacf7dbb60885dab8dab5dcb503d",
     "haskell/app/Trader/App/BacktestGate.hs": "b5a29c188b465fb6a1d7b94b53d958369405045733f45ce430a8a013496bade0",
     "haskell/app/Trader/App/AsyncJobAdmission.hs": "2a37ca08029402e5da998cdc2542813b6b3c392a275cc758345c4ff30a5aef5e",
-    "haskell/test/TestMain.hs": "a7f2d720d149f0dc42b3cf37f874522c60724d50fadec6f99b5785f3fa3c2d37",
+    "haskell/test/TestMain.hs": "9a18c780c1bd0e2c02a2f477d40e40481d47a136b76ee51a42bd84bcdc75fd55",
     "haskell/test/Trader/Test/BacktestGate.hs": "8bd8432d6fccfa69a180f64476269c47c1a77cd0673bed21482c83c8c1ece9bf",
     "haskell/trader.cabal": "f40e61af1b69424829595bbe7e506157086f8b45814ae213d14f8e7e0f4b3d75",
     "scripts/formal/backtest_gate.py": "ca59d6c12d70fbe4c350aeeb622993c5cb522ab47092c4b5467b0492c83d6c09",
