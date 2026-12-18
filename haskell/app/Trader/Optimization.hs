@@ -31,7 +31,7 @@ import Trader.Formal.Optimization (
  )
 import Trader.Method (Method (..))
 import Trader.Metrics (BacktestMetrics (..), computeMetrics)
-import Trader.SignalGates (signalEntryHeadroomThresholdCap)
+import Trader.SignalGates (signalDirectionalityWarmupCloses, signalEntryHeadroomThresholdCap)
 import Trader.Trading (BacktestResult (..), EnsembleConfig (..), StepMeta (..), emptyBacktestCostAttribution, simulateEnsembleVWithHLChecked)
 
 data TuneObjective
@@ -3314,7 +3314,10 @@ sweepThresholdWithHLWith cfg method baseCfg closes highs lows kalPred lstmPred m
                                                       openTimesF = fmap (V.slice t0 (steps + 1)) (ecOpenTimes btCfg)
                                                       metaMaskF = fmap (V.slice t0 steps) metaMask
                                                       openPricesF = fmap (V.slice t0 (steps + 1)) (ecOpenPrices btCfg)
-                                                      btCfgFold = btCfg{ecOpenTimes = openTimesF, ecOpenPrices = openPricesF, ecMetaMask = metaMaskF}
+                                                      -- The fold's directionality window continues from the closes
+                                                      -- before it instead of restarting at the fold boundary.
+                                                      warmupF = signalDirectionalityWarmupCloses (ecSignalGateConfig btCfg) (ecDirectionalityWarmupCloses btCfg) pricesV t0
+                                                      btCfgFold = btCfg{ecOpenTimes = openTimesF, ecOpenPrices = openPricesF, ecMetaMask = metaMaskF, ecDirectionalityWarmupCloses = warmupF}
                                                       btFoldE = simulateEnsembleVWithHLChecked btCfgFold 1 pricesF highsF lowsF kalF lstmF metaF
                                                    in case btFoldE of
                                                         Left _ -> ineligibleScore

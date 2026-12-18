@@ -589,6 +589,7 @@ import Trader.SignalGates (
     predictorLivenessToJson,
     signalCrossAssetCheck,
     signalDirectionalitySnapshotWithConfig,
+    signalDirectionalityWarmupCloses,
     signalEntryEdgeSpikeAuditWarningWithConfig,
     signalEntryEdgeSpikeEntryOkWithConfig,
     signalEntryFeeBufferOkWithConfig,
@@ -12704,6 +12705,7 @@ botOptimizeAfterOperation st = do
                                 , ecMaxPositionSize = argMaxPositionSize args
                                 , ecSignalGateConfig = signalGateConfigFromArgs args
                                 , ecDirectionalityGateHysteresis = Just (argRegimeBankHysteresis args)
+                                , ecDirectionalityWarmupCloses = signalDirectionalityWarmupCloses (signalGateConfigFromArgs args) V.empty pricesV start
                                 , ecEntryEdgeSpikeAuditOnly = entryEdgeSpikeAuditOnlyForArgs args (argMethod args)
                                 , ecEntryEdgeSpikeConsecutive = 0
                                 , ecMinEdge = minEdge
@@ -33441,6 +33443,7 @@ computeBacktestSummary args lookback series mBinanceEnv = do
                 , ecMaxPositionSize = argMaxPositionSize args
                 , ecSignalGateConfig = signalGateConfigFromArgs args
                 , ecDirectionalityGateHysteresis = Just (argRegimeBankHysteresis args)
+                , ecDirectionalityWarmupCloses = V.empty
                 , ecEntryEdgeSpikeAuditOnly = entryEdgeSpikeAuditOnlyForArgs args methodForComputation
                 , ecEntryEdgeSpikeConsecutive = 0
                 , ecMinEdge = minEdge
@@ -33554,8 +33557,23 @@ computeBacktestSummary args lookback series mBinanceEnv = do
                 , ecKellyLiteCap = argKellyLiteCap args
                 }
 
-        baseCfgTune = baseCfg{ecOpenTimes = V.fromList <$> tuneOpenTimes, ecOpenPrices = V.fromList <$> tuneOpens}
-        baseCfgBacktest = baseCfg{ecOpenTimes = V.fromList <$> backtestOpenTimes, ecOpenPrices = V.fromList <$> backtestOpens}
+        -- The closes before a slice that starts at this index of the series:
+        -- the history the live directionality gate had at the slice's first bars.
+        directionalityWarmupAt :: Int -> V.Vector Double
+        directionalityWarmupAt = signalDirectionalityWarmupCloses (ecSignalGateConfig baseCfg) V.empty pricesV
+
+        baseCfgTune =
+            baseCfg
+                { ecOpenTimes = V.fromList <$> tuneOpenTimes
+                , ecOpenPrices = V.fromList <$> tuneOpens
+                , ecDirectionalityWarmupCloses = directionalityWarmupAt fitSize
+                }
+        baseCfgBacktest =
+            baseCfg
+                { ecOpenTimes = V.fromList <$> backtestOpenTimes
+                , ecOpenPrices = V.fromList <$> backtestOpens
+                , ecDirectionalityWarmupCloses = directionalityWarmupAt trainEnd
+                }
 
         offsetBacktestPred = max 0 (trainEnd - predStart)
         signalDelay = argBacktestSignalDelayBars args
@@ -34196,7 +34214,13 @@ computeBacktestSummary args lookback series mBinanceEnv = do
                         openTimesF = fmap (V.slice t0 (steps + 1)) (ecOpenTimes backtestCfg)
                         metaMaskF = fmap (V.slice t0 steps) metaMaskUsedBacktest
                         openPricesF = fmap (V.slice t0 (steps + 1)) (ecOpenPrices backtestCfg)
-                        backtestCfgFold = backtestCfg{ecOpenTimes = openTimesF, ecOpenPrices = openPricesF, ecMetaMask = metaMaskF}
+                        backtestCfgFold =
+                            backtestCfg
+                                { ecOpenTimes = openTimesF
+                                , ecOpenPrices = openPricesF
+                                , ecMetaMask = metaMaskF
+                                , ecDirectionalityWarmupCloses = directionalityWarmupAt (trainEnd + t0)
+                                }
                      in case simulateEnsembleWithHLChecked backtestCfgFold 1 pricesF highsF lowsF kalF lstmF metaF of
                             Left err -> Left err
                             Right bt ->

@@ -141,6 +141,7 @@ data EnsembleConfig = EnsembleConfig
     , ecMaxPositionSize :: !Double
     , ecSignalGateConfig :: !SignalGateConfig
     , ecDirectionalityGateHysteresis :: !(Maybe Double)
+    , ecDirectionalityWarmupCloses :: !(V.Vector Double)
     , ecEntryEdgeSpikeAuditOnly :: !Bool
     , ecEntryEdgeSpikeConsecutive :: !Int
     , ecMinSignalToNoise :: !Double
@@ -1529,6 +1530,17 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                     xs
                                          in if countY == 0 then 0 else sumY / fromIntegral countY
 
+                                    -- The closes the directionality gate reads: this slice's own after
+                                    -- the ones the caller says precede it, so the window at the first
+                                    -- bars is the one the live signal had instead of a truncated one.
+                                    directionalityWarmupBars :: Int
+                                    directionalityWarmupBars = V.length (ecDirectionalityWarmupCloses cfg)
+
+                                    directionalityClosesV :: V.Vector Double
+                                    directionalityClosesV
+                                        | directionalityWarmupBars <= 0 = pricesV
+                                        | otherwise = ecDirectionalityWarmupCloses cfg V.++ pricesV
+
                                     returnsV :: V.Vector Double
                                     returnsV =
                                         V.generate stepCount $ \i ->
@@ -2525,7 +2537,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                         case ecDirectionalityGateHysteresis cfg of
                                                             Just hysteresis
                                                                 | needsEntry ->
-                                                                    case signalDirectionalitySnapshotWithConfig (ecSignalGateConfig cfg) hysteresis Nothing pricesV t (Just dir) of
+                                                                    case signalDirectionalitySnapshotWithConfig (ecSignalGateConfig cfg) hysteresis Nothing directionalityClosesV (directionalityWarmupBars + t) (Just dir) of
                                                                         Just snapshot | dsNonDirectional snapshot -> (False, dsReason snapshot)
                                                                         _ -> (True, Nothing)
                                                             _ -> (True, Nothing)

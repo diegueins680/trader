@@ -909,6 +909,7 @@ optimizerPublicSurfaceBaseConfig =
         , ecMaxPositionSize = 1
         , ecSignalGateConfig = defaultSignalGateConfig
         , ecDirectionalityGateHysteresis = Nothing
+        , ecDirectionalityWarmupCloses = V.empty
         , ecEntryEdgeSpikeAuditOnly = False
         , ecEntryEdgeSpikeConsecutive = 0
         , ecMinSignalToNoise = 0

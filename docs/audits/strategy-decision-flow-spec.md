@@ -197,7 +197,7 @@ It then routes the post-direction gates it owns through `signalRunPostDirectionG
 - cloud gate
 - price-action gate
 - signal-to-noise gate
-- directionality gate (`NON_DIRECTIONAL_*`), when `ecDirectionalityGateHysteresis` is set, which the CLI backtest and the live re-tune sweep do. It calls `signalDirectionalitySnapshotWithConfig` on the closes up to the bar with the combo's settings. The simulator carries no regime probabilities, so it decides the weak band on the window's z-score alone; that is exactly the latest-signal gate for methods without a Kalman context (the technical-analysis methods), and for Kalman-based methods it omits only the mean-reversion-dominant and invalid-regime vetoes.
+- directionality gate (`NON_DIRECTIONAL_*`), when `ecDirectionalityGateHysteresis` is set, which the CLI backtest and the live re-tune sweep do. It calls `signalDirectionalitySnapshotWithConfig` on the closes up to the bar with the combo's settings. A simulated slice (tune window, backtest window, walk-forward fold, live re-tune window) passes the closes before it in `ecDirectionalityWarmupCloses`, so the window does not restart at a slice or fold boundary. The simulator carries no regime probabilities, so it decides the weak band on the window's z-score alone; that is exactly the latest-signal gate for methods without a Kalman context (the technical-analysis methods), and for Kalman-based methods it omits only the mean-reversion-dominant and invalid-regime vetoes.
 
 ### Surface-specific vs latest-signal
 Backtest passes explicit allow/no-op checks for latest-signal-only contexts it does not own locally:
