@@ -11429,6 +11429,7 @@ testBacktestAppliesLiveDirectionalityGate = do
         chop = pricesFromReturns [0.01, -0.01, 0.01, -0.01, 0.01, 0, 0]
         weakBandDown = pricesFromReturns [0, -0.02, 0.01, -0.02, 0.01, 0, 0]
         weakBandUp = pricesFromReturns [0, 0.02, -0.01, 0.02, -0.01, 0, 0]
+        forecasts :: Double -> V.Vector Double -> V.Vector Double
         forecasts move prices =
             V.imap (\bar price -> if bar == entryBar then price * (1 + move) else price) (V.init prices)
         baseCfg =
@@ -11441,6 +11442,7 @@ testBacktestAppliesLiveDirectionalityGate = do
                 , ecPositioning = LongShort
                 , ecSignalGateConfig = gateCfg
                 }
+        run :: Maybe Double -> Double -> V.Vector Double -> BacktestResult
         run mHysteresis move prices =
             let predictions = forecasts move prices
              in simulateEnsemble
@@ -11452,11 +11454,14 @@ testBacktestAppliesLiveDirectionalityGate = do
                     predictions
                     predictions
                     (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
         entered result = any ((> 1e-9) . abs) (brPositions result)
+        liveReason :: Double -> Int -> V.Vector Double -> Maybe String
         liveReason hysteresis dir prices =
             signalDirectionalitySnapshotWithConfig gateCfg hysteresis Nothing prices entryBar (Just dir) >>= dsReason
         long = 0.03 :: Double
         short = -0.03 :: Double
+        fixtures :: [(String, V.Vector Double, Double, Int, Maybe String)]
         fixtures =
             [ ("a steady trend", trendUp, long, 1, Nothing)
             , ("a choppy window", chop, long, 1, Just "NON_DIRECTIONAL_CHOP")
@@ -11499,8 +11504,10 @@ testBacktestHeadroomReadsConfiguredMultiple = do
                 , ecMaxPositionSize = 1
                 , ecSignalGateConfig = defaultSignalGateConfig{sgcEntryEdgeHeadroomMultiple = multiple}
                 }
+        run :: Double -> BacktestResult
         run multiple =
             simulateEnsemble (cfgWith multiple) 1 prices prices prices predictions predictions (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
         entered result = any ((> 1e-9) . abs) (brPositions result)
     assert "the default 1.5x headroom rejects a 1.3x entry edge" (not (entered (run 1.5)))
     assert "a combo's 1.2x headroom multiple admits the same entry" (entered (run 1.2))
