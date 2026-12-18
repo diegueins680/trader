@@ -367,10 +367,11 @@ await attempt("journal", async () => {
 });
 // How selective the optimizer's admission gates are, in counts and ratios only.
 // `runs` sums the per-run record summaries the auto-optimizer journals for each
-// attempt: a trial is counted once, under the first gate it failed, and a
-// walk-forward Sharpe-mean rejection already includes the multiple-testing haircut.
-// `trialCounts` are the per-scope trial counts that size that haircut, and
-// `recentAdmissions` shows how far above the floor the admitted combos sit.
+// attempt, whatever its outcome (merged, process failed, merge failed): a trial is
+// counted once, under the first gate it failed, and a walk-forward Sharpe-mean
+// rejection already includes the multiple-testing haircut. `trialCounts` are the
+// per-scope trial counts that size that haircut, and `recentAdmissions` shows how
+// far above the floor the admitted combos sit.
 await attempt("optimizerSelection", async () => {
   const finite = value => typeof value === "number" && Number.isFinite(value);
   const rounded = value => Number(value.toPrecision(4));
@@ -391,7 +392,7 @@ await attempt("optimizerSelection", async () => {
   const bucket = name => {
     const label = typeof name === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(name) ? name : "unknown";
     const key = attempts.has(label) || attempts.size < 6 ? label : "other";
-    if (!attempts.has(key)) attempts.set(key, { runs: 0, runsWithAdmission: 0, failedRuns: 0, admitted: 0, ...Object.fromEntries(summaryKeys.map(name => [name, 0])) });
+    if (!attempts.has(key)) attempts.set(key, { runs: 0, runsWithAdmission: 0, failedRuns: 0, mergeFailedRuns: 0, admitted: 0, ...Object.fromEntries(summaryKeys.map(name => [name, 0])) });
     return attempts.get(key);
   };
   const count = value => finite(value) && value > 0 ? value : 0;
@@ -399,15 +400,21 @@ await attempt("optimizerSelection", async () => {
   for (const file of (await journalFiles()).slice(0, 3)) {
     for await (const event of journalEvents(file)) {
       const type = event.type;
-      if (type !== "optimizer.auto.admitted" && type !== "optimizer.auto.no_admission" && type !== "optimizer.auto.run_failed") continue;
+      const processFailed = type === "optimizer.auto.run_failed", mergeFailed = type === "optimizer.auto.merge_failed";
+      if (!processFailed && !mergeFailed && type !== "optimizer.auto.admitted" && type !== "optimizer.auto.no_admission") continue;
       if (finite(event.atMs)) { fromMs = Math.min(fromMs ?? event.atMs, event.atMs); toMs = Math.max(toMs ?? event.atMs, event.atMs); }
-      if (type === "optimizer.auto.run_failed") { bucket(event.attempt).failedRuns += 1; continue; }
-      const details = event.details ?? {};
-      const slot = bucket(details.attempt);
-      slot.runs += 1;
-      if (type === "optimizer.auto.admitted") slot.runsWithAdmission += 1;
-      slot.admitted += count(details.admission?.admittedCount);
-      for (const key of summaryKeys) slot[key] += count(details.recordsSummary?.[key]);
+      // A failed outcome carries its attempt and record summary at the top level, a merged one under `details`.
+      const outcome = processFailed || mergeFailed ? event : event.details ?? {};
+      const slot = bucket(outcome.attempt);
+      if (processFailed) slot.failedRuns += 1;
+      else if (mergeFailed) slot.mergeFailedRuns += 1;
+      else {
+        slot.runs += 1;
+        if (type === "optimizer.auto.admitted") slot.runsWithAdmission += 1;
+        slot.admitted += count(outcome.admission?.admittedCount);
+      }
+      // Trials of a failed attempt were scored against the same gates, so they count too.
+      for (const key of summaryKeys) slot[key] += count(outcome.recordsSummary?.[key]);
     }
   }
   // Trial counts as last stored, one small text file per symbol and interval; the
@@ -435,14 +442,17 @@ await attempt("optimizerSelection", async () => {
   };
   // Leaderboard combos created in the last days: tiers and, for those that carry a
   // walk-forward summary, the Sharpe mean's margin over the floor in units of the fold
-  // dispersion (marginOverStd) and of the standard error at the requested fold count.
+  // dispersion (marginOverStd). A combo stores the fold count it requested, not the one
+  // the backtest evaluated, which can be lower; so the margin in standard errors is only
+  // given at the requested count, the most the true margin of a combo above the floor
+  // can be. It can show that the haircut was not applied, never that it was.
   const floor = gate.minWfSharpeMean ?? 0.3;
   const recentAdmissions = days => {
     const since = Date.now() - days * 86400000;
     const recent = boardCombos.filter(combo => finite(combo.createdAtMs) && combo.createdAtMs >= since);
     const tiers = {};
     for (const combo of recent) { const tier = safeText(combo.processing?.tier ?? "unknown").slice(0, 30); tiers[tier] = (tiers[tier] ?? 0) + 1; }
-    const means = [], deviations = [], margins = [], standardErrorMargins = [];
+    const means = [], deviations = [], margins = [], requestedFolds = [], marginsAtRequestedFolds = [];
     for (const combo of recent) {
       const mean = combo.metrics?.walkForwardSummary?.sharpeMean, deviation = combo.metrics?.walkForwardSummary?.sharpeStd;
       if (!finite(mean) || !finite(deviation) || deviation < 0) continue;
@@ -451,9 +461,14 @@ await attempt("optimizerSelection", async () => {
       if (deviation === 0) continue;
       margins.push((mean - floor) / deviation);
       const folds = combo.params?.walkForwardFolds;
-      if (finite(folds) && folds >= 1) standardErrorMargins.push((mean - floor) / deviation * Math.sqrt(folds));
+      if (!finite(folds) || folds < 1) continue;
+      requestedFolds.push(folds);
+      marginsAtRequestedFolds.push((mean - floor) / deviation * Math.sqrt(folds));
     }
-    return { days, count: recent.length, tiers, withWalkForward: means.length, sharpeMean: quantiles(means), sharpeStd: quantiles(deviations), marginOverStd: quantiles(margins), marginInStandardErrors: quantiles(standardErrorMargins) };
+    return {
+      days, count: recent.length, tiers, withWalkForward: means.length, sharpeMean: quantiles(means), sharpeStd: quantiles(deviations),
+      marginOverStd: quantiles(margins), requestedFolds: quantiles(requestedFolds, value => value), marginInStandardErrorsAtRequestedFolds: quantiles(marginsAtRequestedFolds),
+    };
   };
   return {
     gate, runs: { fromMs, toMs, byAttempt: Object.fromEntries(attempts) }, trialCounts: await trialCounts(),

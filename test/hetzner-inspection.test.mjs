@@ -94,7 +94,9 @@ test("research inspection reports how selective the optimizer's admission gates 
       [
         outcome("optimizer.auto.no_admission", now - 5 * hour, "primary", 0, { records: 4, walkForwardSharpeMeanFiltered: 3, recoveryFiltered: 3, timeouts: 1 }),
         outcome("optimizer.auto.no_admission", now - 4 * hour, "discovery-recovery", 0, { records: 6, activityFiltered: 2, walkForwardSharpeMeanFiltered: 4, recoveryFiltered: 6 }),
-        { type: "optimizer.auto.run_failed", atMs: now - 6 * hour, attempt: "primary", symbol: "ETHUSDT", error: "exit 1", recordsSummary: summary({ records: 2 }) },
+        // Failed outcomes carry the attempt and the summary at the top level; their trials still count.
+        { type: "optimizer.auto.run_failed", atMs: now - 6 * hour, attempt: "primary", symbol: "ETHUSDT", error: "exit 1", recordsSummary: summary({ records: 2, timeouts: 2 }) },
+        { type: "optimizer.auto.merge_failed", atMs: now - 4.5 * hour, attempt: "discovery-recovery", symbol: "ETHUSDT", error: "merge exit 1", recordsSummary: summary({ records: 6, eligible: 1, sharpeFiltered: 5, recoveryFiltered: 5 }) },
       ],
       [
         outcome("optimizer.auto.admitted", now - 3 * hour, "primary", 2, { records: 4, eligible: 2, minEdgeFiltered: 1, walkForwardSharpeStdFiltered: 1, recoveryFiltered: 2 }),
@@ -130,28 +132,30 @@ test("research inspection reports how selective the optimizer's admission gates 
   // The journal report is unchanged by the shared reader: every event is counted by
   // type and optimizer rows keep only their top-level scalar fields.
   assert.deepEqual(report.journal.counts, {
-    "optimizer.auto.no_admission": 4, "optimizer.auto.run_failed": 1, "optimizer.auto.admitted": 2,
+    "optimizer.auto.no_admission": 4, "optimizer.auto.run_failed": 1, "optimizer.auto.merge_failed": 1, "optimizer.auto.admitted": 2,
     "optimizer.combos.backtest": 1, "server.start": 1, unknown: 1,
   });
   assert.deepEqual(report.journal.files.map(file => file.name), ["trader-1.jsonl", "trader-0.jsonl"]);
   assert.deepEqual(report.journal.recent.find(row => row.type === "optimizer.combos.backtest"), { type: "optimizer.combos.backtest", atMs: now - hour, symbol: "BTCUSDT", objective: "sharpe" });
-  assert.equal(report.journal.recent.length, 8);
+  assert.equal(report.journal.recent.length, 9);
 
   const selection = report.optimizerSelection;
   assert.deepEqual(selection.gate, { minWfSharpeMean: 0.3, maxWfSharpeStd: 1.5, trialsHaircut: 1 });
   assert.equal(selection.runs.fromMs, now - 6 * hour);
   assert.equal(selection.runs.toMs, now - hour);
   assert.deepEqual(Object.keys(selection.runs.byAttempt).sort(), ["constructor", "discovery-recovery", "primary", "unknown"]);
+  // Two merged runs plus the failed one's two trials.
   assert.deepEqual(selection.runs.byAttempt.primary, {
-    runs: 2, runsWithAdmission: 1, failedRuns: 1, admitted: 2,
-    ...summary({ records: 8, eligible: 2, minEdgeFiltered: 1, walkForwardSharpeMeanFiltered: 3, walkForwardSharpeStdFiltered: 1, recoveryFiltered: 5, timeouts: 1 }),
+    runs: 2, runsWithAdmission: 1, failedRuns: 1, mergeFailedRuns: 0, admitted: 2,
+    ...summary({ records: 10, eligible: 2, minEdgeFiltered: 1, walkForwardSharpeMeanFiltered: 3, walkForwardSharpeStdFiltered: 1, recoveryFiltered: 5, timeouts: 3 }),
   });
+  // One merged run plus the six trials of the run whose merge failed.
   assert.deepEqual(selection.runs.byAttempt["discovery-recovery"], {
-    runs: 1, runsWithAdmission: 0, failedRuns: 0, admitted: 0,
-    ...summary({ records: 6, activityFiltered: 2, walkForwardSharpeMeanFiltered: 4, recoveryFiltered: 6 }),
+    runs: 1, runsWithAdmission: 0, failedRuns: 0, mergeFailedRuns: 1, admitted: 0,
+    ...summary({ records: 12, eligible: 1, activityFiltered: 2, sharpeFiltered: 5, walkForwardSharpeMeanFiltered: 4, recoveryFiltered: 11 }),
   });
-  assert.deepEqual(selection.runs.byAttempt.constructor, { runs: 1, runsWithAdmission: 1, failedRuns: 0, admitted: 0, ...summary({}) });
-  assert.deepEqual(selection.runs.byAttempt.unknown, { runs: 2, runsWithAdmission: 0, failedRuns: 0, admitted: 0, ...summary({}) });
+  assert.deepEqual(selection.runs.byAttempt.constructor, { runs: 1, runsWithAdmission: 1, failedRuns: 0, mergeFailedRuns: 0, admitted: 0, ...summary({}) });
+  assert.deepEqual(selection.runs.byAttempt.unknown, { runs: 2, runsWithAdmission: 0, failedRuns: 0, mergeFailedRuns: 0, admitted: 0, ...summary({}) });
 
   const counts = selection.trialCounts;
   assert.equal(counts.scopes, 2);
@@ -166,17 +170,20 @@ test("research inspection reports how selective the optimizer's admission gates 
   assert.deepEqual(lastDay, {
     days: 1, count: 1, tiers: { deployable: 1 }, withWalkForward: 1,
     sharpeMean: { min: 1.3, p10: 1.3, median: 1.3, max: 1.3 }, sharpeStd: { min: 0.5, p10: 0.5, median: 0.5, max: 0.5 },
-    marginOverStd: { min: 2, p10: 2, median: 2, max: 2 }, marginInStandardErrors: { min: 4, p10: 4, median: 4, max: 4 },
+    marginOverStd: { min: 2, p10: 2, median: 2, max: 2 }, requestedFolds: { min: 4, p10: 4, median: 4, max: 4 },
+    marginInStandardErrorsAtRequestedFolds: { min: 4, p10: 4, median: 4, max: 4 },
   });
   assert.deepEqual([lastWeek.days, lastWeek.count, lastWeek.withWalkForward], [7, 2, 2]);
   assert.deepEqual(lastWeek.tiers, { deployable: 1, candidate: 1 });
   assert.deepEqual(lastWeek.marginOverStd, { min: 2, p10: 2, median: 2, max: 2 });
-  assert.deepEqual(lastWeek.marginInStandardErrors, { min: 4, p10: 4, median: 6, max: 6 });
+  assert.deepEqual(lastWeek.requestedFolds, { min: 4, p10: 4, median: 9, max: 9 });
+  assert.deepEqual(lastWeek.marginInStandardErrorsAtRequestedFolds, { min: 4, p10: 4, median: 6, max: 6 });
   // A combo without fold dispersion has no margin; one without a summary is only counted.
   assert.deepEqual([lastMonth.days, lastMonth.count, lastMonth.withWalkForward], [30, 4, 3]);
   assert.deepEqual(lastMonth.tiers, { deployable: 1, candidate: 2, raw: 1 });
   assert.deepEqual(lastMonth.sharpeStd, { min: 0, p10: 0, median: 0.3, max: 0.5 });
   assert.deepEqual(lastMonth.marginOverStd, { min: 2, p10: 2, median: 2, max: 2 });
+  assert.deepEqual(lastMonth.requestedFolds, { min: 4, p10: 4, median: 9, max: 9 });
 });
 
 test("trading inspection reports the selection section without optimizer state", async () => {
@@ -202,7 +209,7 @@ test("trading inspection reports the selection section without optimizer state",
   assert.equal(selection.wfFloor, 0.3);
   assert.deepEqual(selection.recentAdmissions.map(window => window.count), [0, 1, 1]);
   assert.deepEqual(selection.recentAdmissions[1].marginOverStd, { min: -0.25, p10: -0.25, median: -0.25, max: -0.25 });
-  assert.deepEqual(selection.recentAdmissions[1].marginInStandardErrors, { min: -0.5, p10: -0.5, median: -0.5, max: -0.5 });
+  assert.deepEqual(selection.recentAdmissions[1].marginInStandardErrorsAtRequestedFolds, { min: -0.5, p10: -0.5, median: -0.5, max: -0.5 });
 });
 
 test("a missing or empty optimizer directory reports no trial counts", async () => {

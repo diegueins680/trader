@@ -306,10 +306,13 @@ this audit shipped can be read against production.
 - **Change in this follow-up:** the inspection now reports `optimizerSelection`
   on both roles: the gate settings, the per-attempt sums of those record
   summaries, the stored per-scope trial counts with √(2 ln N), and the margin of
-  recently created combos over the floor in fold-dispersion and standard-error
-  units. The next run answers the three questions above. A combo admitted under
-  the haircut has `marginInStandardErrors ≥ trialsHaircut × √(2 ln N)` at its
-  admission; a minimum near zero means the haircut is not being applied.
+  recently created combos over the floor in fold-dispersion units. The next run
+  answers the three questions above. A combo stores the fold count it
+  requested, not the one its backtest evaluated, so the margin in standard
+  errors is reported at the requested count, an upper bound. A combo admitted
+  under the haircut has `marginInStandardErrorsAtRequestedFolds ≥ trialsHaircut
+  × √(2 ln N)` at its admission; a lower value shows the haircut was not
+  applied, a higher one does not prove it was.
 
 **Signals and execution (trading server).** Ten pinned workers, all
 `ta_regime_switch` or `ta_best` on 6 h bars.
