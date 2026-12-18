@@ -772,6 +772,8 @@ main = do
     testSignalGatesPublicSurfaceRegression
     testSignalGateVolTargetPrecedesCloud
     testDecisionParitySharedGatePrecedence
+    testBacktestAppliesLiveDirectionalityGate
+    testBacktestHeadroomReadsConfiguredMultiple
     testTradingPublicSurfaceRegression
     testKellyLiteBacktestSizingRegression
     testPositionSizeScaleSanityInvariant
@@ -5728,6 +5730,7 @@ sampleEnsembleConfig =
         , ecIntrabarFill = StopFirst
         , ecMaxPositionSize = 1
         , ecSignalGateConfig = defaultSignalGateConfig
+        , ecDirectionalityGateHysteresis = Nothing
         , ecEntryEdgeSpikeAuditOnly = False
         , ecMinSignalToNoise = 0
         , ecSnrSizeWeight = 0
@@ -11409,6 +11412,99 @@ testDecisionParitySharedGatePrecedence = do
     assert
         "backtest consumes the shared volatility gate and blocks the same entry"
         (all ((<= 1e-9) . abs) (brPositions volatilityBlocked))
+
+{- | The backtest engine applies the directionality gate the live signal applies.
+Each fixture has a single forecast, at bar 5, so the only possible entry is
+there, and the four returns before it decide the gate. With the gate off every
+fixture enters. With it on, the engine enters exactly where
+'signalDirectionalitySnapshotWithConfig', the function the live signal calls
+(here without regime probabilities, as for a method with no Kalman context),
+reports no veto.
+-}
+testBacktestAppliesLiveDirectionalityGate :: IO ()
+testBacktestAppliesLiveDirectionalityGate = do
+    let entryBar = 5 :: Int
+        gateCfg = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+        trendUp = pricesFromReturns [0.01, 0.01, 0.01, 0.01, 0.01, 0, 0]
+        chop = pricesFromReturns [0.01, -0.01, 0.01, -0.01, 0.01, 0, 0]
+        weakBandDown = pricesFromReturns [0, -0.02, 0.01, -0.02, 0.01, 0, 0]
+        weakBandUp = pricesFromReturns [0, 0.02, -0.01, 0.02, -0.01, 0, 0]
+        forecasts move prices =
+            V.imap (\bar price -> if bar == entryBar then price * (1 + move) else price) (V.init prices)
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecPositioning = LongShort
+                , ecSignalGateConfig = gateCfg
+                }
+        run mHysteresis move prices =
+            let predictions = forecasts move prices
+             in simulateEnsemble
+                    baseCfg{ecDirectionalityGateHysteresis = mHysteresis}
+                    1
+                    prices
+                    prices
+                    prices
+                    predictions
+                    predictions
+                    (Nothing :: Maybe (V.Vector StepMeta))
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+        liveReason hysteresis dir prices =
+            signalDirectionalitySnapshotWithConfig gateCfg hysteresis Nothing prices entryBar (Just dir) >>= dsReason
+        long = 0.03 :: Double
+        short = -0.03 :: Double
+        fixtures =
+            [ ("a steady trend", trendUp, long, 1, Nothing)
+            , ("a choppy window", chop, long, 1, Just "NON_DIRECTIONAL_CHOP")
+            , ("a weak band moving against a long", weakBandDown, long, 1, Just "NON_DIRECTIONAL_WEAK_BAND")
+            , ("a weak band moving with a long", weakBandUp, long, 1, Nothing)
+            , ("a weak band moving with a short", weakBandDown, short, -1, Nothing)
+            , ("a weak band moving against a short", weakBandUp, short, -1, Just "NON_DIRECTIONAL_WEAK_BAND")
+            ]
+    forM_ fixtures $ \(label, prices, move, dir, expectedReason) -> do
+        assert
+            ("without the gate the backtest enters on " ++ label)
+            (entered (run Nothing move prices))
+        assert
+            ("the live directionality gate gives the expected verdict on " ++ label)
+            (liveReason 0 dir prices == expectedReason)
+        assert
+            ("with the gate the backtest enters on " ++ label ++ " exactly when the live gate allows it")
+            (entered (run (Just 0) move prices) == isNothing expectedReason)
+    assert
+        "a non-finite hysteresis is malformed gate evidence for the live signal"
+        (liveReason (0 / 0) 1 trendUp == Just "NON_DIRECTIONAL_MALFORMED")
+    assert
+        "the backtest fails closed on the same malformed evidence"
+        (not (entered (run (Just (0 / 0)) long trendUp)))
+
+{- | The engine's entry-edge headroom check reads the combo's multiple, as the
+live signal's does. A 1.3 % forecast against a 1 % open threshold is 1.3x
+headroom: rejected at the default 1.5x, admitted by a combo that sets 1.2x.
+-}
+testBacktestHeadroomReadsConfiguredMultiple :: IO ()
+testBacktestHeadroomReadsConfiguredMultiple = do
+    let prices = V.fromList [100 :: Double, 100, 100, 100, 100]
+        predictions = V.imap (\bar price -> if bar == (2 :: Int) then price * 1.013 else price) (V.init prices)
+        cfgWith multiple =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.01
+                , ecCloseThreshold = 0.005
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = defaultSignalGateConfig{sgcEntryEdgeHeadroomMultiple = multiple}
+                }
+        run multiple =
+            simulateEnsemble (cfgWith multiple) 1 prices prices prices predictions predictions (Nothing :: Maybe (V.Vector StepMeta))
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+    assert "the default 1.5x headroom rejects a 1.3x entry edge" (not (entered (run 1.5)))
+    assert "a combo's 1.2x headroom multiple admits the same entry" (entered (run 1.2))
+    assert "a combo's 2x headroom multiple rejects it" (not (entered (run 2)))
 
 testSignalDirectionalityLiveSemanticsRegression :: IO ()
 testSignalDirectionalityLiveSemanticsRegression = do

@@ -188,7 +188,7 @@ Live adds a second stateful layer after latest-signal:
 ### Entry-side gates
 Backtest applies the entry-only edge checks before the structural reducer:
 - `signalEntryEdgeSpikeOk`
-- `signalEntryHeadroomOk`
+- `signalEntryHeadroomOk`, with the combo's headroom multiple as latest-signal does
 
 It then routes the post-direction gates it owns through `signalRunPostDirectionGates`:
 - volatility gate
@@ -197,10 +197,10 @@ It then routes the post-direction gates it owns through `signalRunPostDirectionG
 - cloud gate
 - price-action gate
 - signal-to-noise gate
+- directionality gate (`NON_DIRECTIONAL_*`), when `ecDirectionalityGateHysteresis` is set, which the CLI backtest and the live re-tune sweep do. It calls `signalDirectionalitySnapshotWithConfig` on the closes up to the bar with the combo's settings. The simulator carries no regime probabilities, so it decides the weak band on the window's z-score alone; that is exactly the latest-signal gate for methods without a Kalman context (the technical-analysis methods), and for Kalman-based methods it omits only the mean-reversion-dominant and invalid-regime vetoes.
 
 ### Surface-specific vs latest-signal
 Backtest passes explicit allow/no-op checks for latest-signal-only contexts it does not own locally:
-- `NON_DIRECTIONAL_*`
 - `REGIME_EDGE`
 - `MTF_CONSENSUS`
 - `CROSS_ASSET`
@@ -280,7 +280,7 @@ Backtest then layers:
 - max-hold / risk-halt concepts exist in both worlds
 
 **Remaining surface differences**
-- backtest uses `signalRunPostDirectionGates` for available gates, but passes no-op checks for latest-signal-only evidence not present in simulator context
+- backtest uses `signalRunPostDirectionGates` for available gates, including the directionality gate on closes, but passes no-op checks for latest-signal-only evidence not present in simulator context (regime probabilities, higher timeframes, other assets, the meta-label model, funding and open interest)
 - backtest does not share `volConfStatefulCloseDirection`
 - latest-signal has richer gate-reason surface than backtest
 - live uses latest-signal + stateful wrapper, while backtest owns a separate inlined state machine

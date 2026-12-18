@@ -908,6 +908,7 @@ optimizerPublicSurfaceBaseConfig =
         , ecIntrabarFill = StopFirst
         , ecMaxPositionSize = 1
         , ecSignalGateConfig = defaultSignalGateConfig
+        , ecDirectionalityGateHysteresis = Nothing
         , ecEntryEdgeSpikeAuditOnly = False
         , ecEntryEdgeSpikeConsecutive = 0
         , ecMinSignalToNoise = 0
