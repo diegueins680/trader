@@ -27,8 +27,10 @@ const safeCause = cause => cause == null ? {} : {
 const safeError = error => ({ name: error?.name ?? "Error", message: safeText(error?.message), ...safeCause(error?.cause) });
 const tenantKey = "binance:" + createHash("sha256").update(env.BINANCE_API_KEY.trim() + ":" + env.BINANCE_API_SECRET.trim()).digest("hex");
 const headers = { authorization: "Bearer " + env.TRADER_API_TOKEN, "x-tenant-key": tenantKey };
+// Always the loopback API. The port is 8080 on the servers; this script's own test sets another.
+const apiBase = "http://127.0.0.1:" + (/^\d{2,5}$/.test(env.TRADER_INSPECT_API_PORT ?? "") ? env.TRADER_INSPECT_API_PORT : "8080");
 const request = async (route, payload) => {
-  const response = await fetch("http://127.0.0.1:8080" + route, {
+  const response = await fetch(apiBase + route, {
     headers: { ...headers, ...(payload ? { "content-type": "application/json" } : {}) },
     method: payload ? "POST" : "GET",
     ...(payload ? { body: JSON.stringify(payload) } : {}),
@@ -50,6 +52,7 @@ result.configuration = Object.fromEntries([
   "TRADER_OPTIMIZER_ENABLED", "TRADER_OPTIMIZER_EVERY_SEC", "TRADER_OPTIMIZER_TIMEOUT_SEC",
   "TRADER_BOT_NEURAL_GOVERNOR_ENABLED", "TRADER_BOT_NEURAL_GOVERNOR_ROLLOUT_MODE",
   "TRADER_OPTIMIZER_TRIALS", "TRADER_OPTIMIZER_OBJECTIVE", "TRADER_OPTIMIZER_TRIAL_HEAP_CAP",
+  "TRADER_OPTIMIZER_MIN_WF_SHARPE_MEAN", "TRADER_OPTIMIZER_MAX_WF_SHARPE_STD", "TRADER_OPTIMIZER_WF_SHARPE_TRIALS_HAIRCUT",
   "TRADER_TOP_COMBOS_BACKTEST_ENABLED", "TRADER_TOP_COMBOS_SYNC_EVERY_SEC",
   "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP", "TRADER_BOT_MAX_GROSS_EXPOSURE", "TRADER_BOT_SYMBOLS", "TRADER_PORTFOLIO_AUTO_GRADUATE_STARTED_AT_MS",
   "TRADER_PORTFOLIO_SELECTOR_ROLLOUT_MODE", "TRADER_PORTFOLIO_AUTO_GRADUATE_MIN_DAILY_OBSERVATIONS",
@@ -306,8 +309,8 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("replay", async () => {
     pins: rows,
   };
 });
-await attempt("journal", async () => {
-  const root = env.TRADER_JOURNAL_DIR;
+// The journal's files, newest first, and the events in the last 8 MiB of one of them.
+const journalFiles = async () => {
   const files = [];
   const walk = async (directory, depth = 0) => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -316,43 +319,161 @@ await attempt("journal", async () => {
       else if (entry.isFile()) { const info = await stat(name); files.push({ name, mtime: info.mtimeMs, size: info.size }); }
     }
   };
-  await walk(root);
-  files.sort((a, b) => b.mtime - a.mtime);
+  await walk(env.TRADER_JOURNAL_DIR);
+  return files.sort((a, b) => b.mtime - a.mtime);
+};
+async function* journalEvents(file) {
+  const handle = await open(file.name);
+  try {
+    const length = Math.min(file.size, 8 * 1024 * 1024);
+    const buffer = Buffer.alloc(length);
+    await handle.read(buffer, 0, length, file.size - length);
+    const lines = buffer.toString("utf8").split("\n");
+    if (file.size > length) lines.shift();
+    for (const line of lines) {
+      let event; try { event = JSON.parse(line); } catch { continue; }
+      if (event != null) yield event;
+    }
+  } finally { await handle.close(); }
+}
+await attempt("journal", async () => {
+  const files = await journalFiles();
   const rows = [];
   const counts = {};
   for (const file of files.slice(0, 3)) {
-    const handle = await open(file.name);
-    try {
-      const length = Math.min(file.size, 8 * 1024 * 1024);
-      const buffer = Buffer.alloc(length);
-      await handle.read(buffer, 0, length, file.size - length);
-      const lines = buffer.toString("utf8").split("\n");
-      if (file.size > length) lines.shift();
-      for (const line of lines) {
-        let event; try { event = JSON.parse(line); } catch { continue; }
-        const type = event.type ?? event.kind ?? "unknown";
-        counts[type] = (counts[type] ?? 0) + 1;
-        if (type === "bot.order") {
-          // Outcome fields only: no order ids, quantities or raw exchange payloads.
-          const order = event.event?.order ?? {};
-          const risk = order.marketRisk;
-          const outcome = item => ({ sent: item.sent, mode: item.mode, side: item.side, status: item.status, reduceOnly: item.reduceOnly, filled: (item.executedQty ?? 0) > 0, message: safeText(item.message) });
-          rows.push({
-            type, atMs: event.atMs, symbol: event.symbol, market: event.market, partial: event.partial === true,
-            opSide: event.event?.opSide, ...outcome(order),
-            precedingClose: order.precedingClose ? outcome(order.precedingClose) : null,
-            marketRisk: risk ? { allowed: risk.allowed, admissionOutcome: risk.admissionOutcome, reasons: (risk.reasons ?? []).slice(0, 8).map(safeText), edgeBps: risk.edgeBps, spreadBps: risk.spreadBps, impactBps: risk.impactBps, markBasisBps: risk.markBasisBps } : null,
-          });
-          continue;
-        }
-        if (!/optimizer|graduat|sync.*(fail|error)|autostart.*(fail|error)/i.test(type)) continue;
-        const selected = Object.fromEntries(Object.entries(event).filter(([key, value]) => /^(type|atMs|symbol|count|admittedCount|newestCreatedAtMs|boardCount|beforeCount|afterCount|trials|durationMs|elapsedMs|exitCode|reason|summary|error|message|phase|status|objective)$/.test(key) && ["string", "number", "boolean"].includes(typeof value)).map(([key, value]) => [key, typeof value === "string" ? safeText(value) : value]));
-        rows.push(selected);
+    for await (const event of journalEvents(file)) {
+      const type = event.type ?? event.kind ?? "unknown";
+      counts[type] = (counts[type] ?? 0) + 1;
+      if (type === "bot.order") {
+        // Outcome fields only: no order ids, quantities or raw exchange payloads.
+        const order = event.event?.order ?? {};
+        const risk = order.marketRisk;
+        const outcome = item => ({ sent: item.sent, mode: item.mode, side: item.side, status: item.status, reduceOnly: item.reduceOnly, filled: (item.executedQty ?? 0) > 0, message: safeText(item.message) });
+        rows.push({
+          type, atMs: event.atMs, symbol: event.symbol, market: event.market, partial: event.partial === true,
+          opSide: event.event?.opSide, ...outcome(order),
+          precedingClose: order.precedingClose ? outcome(order.precedingClose) : null,
+          marketRisk: risk ? { allowed: risk.allowed, admissionOutcome: risk.admissionOutcome, reasons: (risk.reasons ?? []).slice(0, 8).map(safeText), edgeBps: risk.edgeBps, spreadBps: risk.spreadBps, impactBps: risk.impactBps, markBasisBps: risk.markBasisBps } : null,
+        });
+        continue;
       }
-    } finally { await handle.close(); }
+      if (!/optimizer|graduat|sync.*(fail|error)|autostart.*(fail|error)/i.test(type)) continue;
+      const selected = Object.fromEntries(Object.entries(event).filter(([key, value]) => /^(type|atMs|symbol|count|admittedCount|newestCreatedAtMs|boardCount|beforeCount|afterCount|trials|durationMs|elapsedMs|exitCode|reason|summary|error|message|phase|status|objective)$/.test(key) && ["string", "number", "boolean"].includes(typeof value)).map(([key, value]) => [key, typeof value === "string" ? safeText(value) : value]));
+      rows.push(selected);
+    }
   }
   rows.sort((a, b) => (a.atMs ?? 0) - (b.atMs ?? 0));
   return { files: files.slice(0, 3).map(file => ({ name: path.basename(file.name), mtime: new Date(file.mtime).toISOString(), size: file.size })), counts, recent: rows.slice(-35) };
+});
+// How selective the optimizer's admission gates are, in counts and ratios only.
+// `runs` sums the per-run record summaries the auto-optimizer journals for each
+// attempt, whatever its outcome (merged, process failed, merge failed): a trial is
+// counted once, under the first gate it failed, and a walk-forward Sharpe-mean
+// rejection already includes the multiple-testing haircut. `trialCounts` are the
+// per-scope trial counts that size that haircut, and `recentAdmissions` shows how
+// far above the floor the admitted combos sit.
+await attempt("optimizerSelection", async () => {
+  const finite = value => typeof value === "number" && Number.isFinite(value);
+  const rounded = value => Number(value.toPrecision(4));
+  // Nearest-rank quantiles of a non-empty list.
+  const quantiles = (values, shown = rounded) => {
+    if (values.length === 0) return null;
+    const sorted = values.slice().sort((a, b) => a - b);
+    const at = fraction => shown(sorted[Math.round(fraction * (sorted.length - 1))]);
+    return { min: at(0), p10: at(0.1), median: at(0.5), max: at(1) };
+  };
+  const setting = key => { const raw = (env[key] ?? "").trim(); const value = Number(raw); return raw !== "" && Number.isFinite(value) ? value : null; };
+  const gate = {
+    minWfSharpeMean: setting("TRADER_OPTIMIZER_MIN_WF_SHARPE_MEAN"), maxWfSharpeStd: setting("TRADER_OPTIMIZER_MAX_WF_SHARPE_STD"),
+    trialsHaircut: setting("TRADER_OPTIMIZER_WF_SHARPE_TRIALS_HAIRCUT"),
+  };
+  const summaryKeys = ["records", "eligible", "activityFiltered", "exposureFiltered", "openThresholdFiltered", "minEdgeFiltered", "sharpeFiltered", "calmarFiltered", "walkForwardMissing", "walkForwardSharpeMeanFiltered", "walkForwardSharpeStdFiltered", "recoveryFiltered", "timeouts"];
+  const attempts = new Map();
+  const bucket = name => {
+    const label = typeof name === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(name) ? name : "unknown";
+    const key = attempts.has(label) || attempts.size < 6 ? label : "other";
+    if (!attempts.has(key)) attempts.set(key, { runs: 0, runsWithAdmission: 0, failedRuns: 0, mergeFailedRuns: 0, admitted: 0, ...Object.fromEntries(summaryKeys.map(name => [name, 0])) });
+    return attempts.get(key);
+  };
+  const count = value => finite(value) && value > 0 ? value : 0;
+  let fromMs = null, toMs = null;
+  for (const file of (await journalFiles()).slice(0, 3)) {
+    for await (const event of journalEvents(file)) {
+      const type = event.type;
+      const processFailed = type === "optimizer.auto.run_failed", mergeFailed = type === "optimizer.auto.merge_failed";
+      if (!processFailed && !mergeFailed && type !== "optimizer.auto.admitted" && type !== "optimizer.auto.no_admission") continue;
+      if (finite(event.atMs)) { fromMs = Math.min(fromMs ?? event.atMs, event.atMs); toMs = Math.max(toMs ?? event.atMs, event.atMs); }
+      // A failed outcome carries its attempt and record summary at the top level, a merged one under `details`.
+      const outcome = processFailed || mergeFailed ? event : event.details ?? {};
+      const slot = bucket(outcome.attempt);
+      if (processFailed) slot.failedRuns += 1;
+      else if (mergeFailed) slot.mergeFailedRuns += 1;
+      else {
+        slot.runs += 1;
+        if (type === "optimizer.auto.admitted") slot.runsWithAdmission += 1;
+        slot.admitted += count(outcome.admission?.admittedCount);
+      }
+      // Trials of a failed attempt were scored against the same gates, so they count too.
+      for (const key of summaryKeys) slot[key] += count(outcome.recordsSummary?.[key]);
+    }
+  }
+  // Trial counts as last stored, one small text file per symbol and interval; the
+  // server decays them linearly over the backtest window when it reads them.
+  const trialCounts = async () => {
+    if (!env.TRADER_STATE_DIR) return null;
+    const directory = path.join(env.TRADER_STATE_DIR, "optimizer");
+    let names;
+    try { names = await readdir(directory); } catch (error) { if (error?.code === "ENOENT") return { scopes: 0 }; throw error; }
+    const scopes = [];
+    for (const name of names) {
+      const match = /^auto-trials-([A-Za-z0-9_-]{1,60})\.count$/.exec(name);
+      if (!match || (await stat(path.join(directory, name))).size > 256) continue;
+      const [countRaw = "", atRaw = ""] = (await readFile(path.join(directory, name), "utf8")).trim().split(/\s+/);
+      const stored = Number(countRaw), at = Number(atRaw);
+      if (countRaw === "" || !Number.isFinite(stored) || stored < 0) continue;
+      scopes.push({ scope: match[1], storedTrials: Math.ceil(stored), ageHours: atRaw !== "" && Number.isFinite(at) ? rounded(Math.max(0, Date.now() - at) / 3600000) : null });
+    }
+    if (scopes.length === 0) return { scopes: 0 };
+    scopes.sort((a, b) => b.storedTrials - a.storedTrials);
+    const storedTrials = quantiles(scopes.map(scope => scope.storedTrials), value => value);
+    // sqrt(2 ln N): the haircut in standard errors of the fold mean, per unit of scale.
+    const standardErrors = trials => trials > 1 ? rounded(Math.sqrt(2 * Math.log(trials))) : 0;
+    return { scopes: scopes.length, storedTrials, haircutStandardErrors: { median: standardErrors(storedTrials.median), max: standardErrors(storedTrials.max) }, largest: scopes.slice(0, 12) };
+  };
+  // Leaderboard combos created in the last days: tiers and, for those that carry a
+  // walk-forward summary, the Sharpe mean's margin over the floor in units of the fold
+  // dispersion (marginOverStd). A combo stores the fold count it requested, not the one
+  // the backtest evaluated, which can be lower; so the margin in standard errors is only
+  // given at the requested count, the most the true margin of a combo above the floor
+  // can be. It can show that the haircut was not applied, never that it was.
+  const floor = gate.minWfSharpeMean ?? 0.3;
+  const recentAdmissions = days => {
+    const since = Date.now() - days * 86400000;
+    const recent = boardCombos.filter(combo => finite(combo.createdAtMs) && combo.createdAtMs >= since);
+    const tiers = {};
+    for (const combo of recent) { const tier = safeText(combo.processing?.tier ?? "unknown").slice(0, 30); tiers[tier] = (tiers[tier] ?? 0) + 1; }
+    const means = [], deviations = [], margins = [], requestedFolds = [], marginsAtRequestedFolds = [];
+    for (const combo of recent) {
+      const mean = combo.metrics?.walkForwardSummary?.sharpeMean, deviation = combo.metrics?.walkForwardSummary?.sharpeStd;
+      if (!finite(mean) || !finite(deviation) || deviation < 0) continue;
+      means.push(mean);
+      deviations.push(deviation);
+      if (deviation === 0) continue;
+      margins.push((mean - floor) / deviation);
+      const folds = combo.params?.walkForwardFolds;
+      if (!finite(folds) || folds < 1) continue;
+      requestedFolds.push(folds);
+      marginsAtRequestedFolds.push((mean - floor) / deviation * Math.sqrt(folds));
+    }
+    return {
+      days, count: recent.length, tiers, withWalkForward: means.length, sharpeMean: quantiles(means), sharpeStd: quantiles(deviations),
+      marginOverStd: quantiles(margins), requestedFolds: quantiles(requestedFolds, value => value), marginInStandardErrorsAtRequestedFolds: quantiles(marginsAtRequestedFolds),
+    };
+  };
+  return {
+    gate, runs: { fromMs, toMs, byAttempt: Object.fromEntries(attempts) }, trialCounts: await trialCounts(),
+    wfFloor: floor, recentAdmissions: result.leaderboard?.error ? null : [1, 7, 30].map(recentAdmissions),
+  };
 });
 await attempt("processes", async () => {
   const matches = [];
@@ -378,7 +499,7 @@ await attempt("memory", async () => {
 });
 // GHC heap gauges from /metrics (empty when the binary runs without +RTS -T).
 await attempt("ghcHeap", async () => {
-  const response = await fetch("http://127.0.0.1:8080/metrics", { headers, signal: AbortSignal.timeout(30000) });
+  const response = await fetch(apiBase + "/metrics", { headers, signal: AbortSignal.timeout(30000) });
   if (!response.ok) throw Error(`HTTP ${response.status} on /metrics`);
   const text = await response.text();
   return Object.fromEntries(text.split("\n").map(line => line.match(/^trader_ghc_([a-z_]+) (\d+)$/)).filter(Boolean).map(m => [m[1], Number(m[2])]));
