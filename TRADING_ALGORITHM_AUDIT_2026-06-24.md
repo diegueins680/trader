@@ -271,3 +271,125 @@ So the "silent priors" concern reduces to one constant (`regimeDivergenceThresho
 The audit counted three epsilons. Reading them: `OrderExecution.hs` uses a 1e-9 dust threshold for fills and residual positions plus a 1e-12 *relative* tolerance in the fill-conservation assertion; `Formal/Execution.hs` restates the same 1e-9 in its naive spec (its 1e-12 appears only as a probe quantity in the verification grids); `VolConfGate.hs`'s 1e-12 is a division guard on the volatility evidence maximum, unrelated to dust. There was no disagreement to reconcile. `OrderExecution.hs` now exports `executionDustQuantity` (1e-9) and `executionRelativeTolerance` (1e-12) and uses them in both accounting paths, with haddocks stating their roles; the formal spec keeps its own literal by design (it must stay naive and independent of the implementation), and `verifyFormalExecution` already checks implementation and spec agree on quantities straddling the threshold (0, 1e-12, 1e-9, 1e-6, …).
 
 With this, every item in §1 and §2 is either implemented (#310, #377–#381) or verified against the source and recorded here.
+
+## 9. Production evidence (2026-12-18)
+
+Source: the **Inspect Hetzner operations** run of 2026-12-17 13:38 UTC (workflow
+run 50065797669), both servers on `608af5d`. This is the first time the changes
+this audit shipped can be read against production.
+
+**Selection (research server).**
+
+| Observation | Value |
+| --- | --- |
+| Leaderboard | 3,878 combos: 43 deployable, 3,174 candidate, 661 raw |
+| Strict deployable candidates | 39 across 5 symbols (ARB 7, BCH 3, DOT 1, NEAR 3, UNI 25) |
+| Auto-optimizer attempts in the journal tail (33 h) | 123 outcomes: 107 admitted at least one combo, 16 admitted none |
+| Discovery-recovery passes started | 62 |
+
+- The leaderboard this audit started from (§1.1: 500 combos, median 4 trades,
+  none with a walk-forward summary) is gone in production. A deployable combo
+  needs a walk-forward summary by construction (`comboProcessingTier`), so the
+  43 deployable rows confirm §7: current runs emit and persist it.
+- The walk-forward gates and the multiple-testing haircut (enabled 2026-11-08;
+  since #412 it counts every earlier trial on the same symbol and interval, not
+  only the run's own) have **not starved admission**: 87 % of attempts admit a
+  combo. With cumulative counts the haircut is several standard errors of the
+  fold mean (√(2 ln N) is 1.7 for a 4-trial run alone, 3.5 at N = 400 and 4.7
+  at N = 55,000), which is a demanding bar for a rate that high.
+- The run cannot say whether trials clear that bar comfortably or the haircut is
+  not in effect. The report did not show whether
+  `TRADER_OPTIMIZER_WF_SHARPE_TRIALS_HAIRCUT` reached the container, which
+  gate rejected the trials that failed, or how far above the floor the
+  admitted ones sit. The server already journals a per-run record summary with
+  one counter per gate; the inspection dropped it.
+- **Change in this follow-up:** the inspection now reports `optimizerSelection`
+  on both roles: the gate settings, the per-attempt sums of those record
+  summaries, the stored per-scope trial counts with √(2 ln N), and the margin of
+  recently created combos over the floor in fold-dispersion and standard-error
+  units. The next run answers the three questions above. A combo admitted under
+  the haircut has `marginInStandardErrors ≥ trialsHaircut × √(2 ln N)` at its
+  admission; a minimum near zero means the haircut is not being applied.
+
+**Signals and execution (trading server).** Ten pinned workers, all
+`ta_regime_switch` or `ta_best` on 6 h bars.
+
+| 30-day replay against live | Value |
+| --- | --- |
+| Bars compared / agreeing | 868 / 830 |
+| Entries taken by the replay / by the live bots | 14 / 1 |
+
+- The report re-computes the live signal function (`signalAtBar`) at seven of
+  the bars where the replay entered and the live bot did not. At four of them
+  it returns the replay's direction (BCH twice, DOGE, DOT): those entries were
+  lost to live-only execution inputs, the size floor first, which #417 fixed.
+  At the other three (BCH `ta_best`, 2026-12-06, -07 and -16) it returns
+  `HOLD (NON_DIRECTIONAL_WEAK_BAND)`, and for the last one, recorded after
+  #417 was deployed, the live bot logged that same reason. That is a signal
+  gate the backtest does not have; see the finding below.
+- The §2.2 staleness cap (#379) is parity-neutral. `technicalPredictionsForBacktest`
+  scores TA methods by running the same streaming candidate functions on each
+  prefix of the series, so the backtest and the live bot apply the cap
+  identically; the strict precomputed `*At` route is used only by the SMA-cross
+  methods.
+- Even at full parity the pinned set trades about 1.4 times per combo per
+  month, which matches its backtests (for example 66–69 trades over 4,936 bars
+  for the ARB candidates). Low activity is a property of the selected
+  strategies, not a gate failure.
+
+**Finding: the backtest does not apply the directionality gate the live bot
+applies, and its parameters are sampled without being tested.** This corrects
+§8, which called the gate thresholds "configurable and swept" after checking
+that they are CLI flags and optimizer ranges, without checking that the
+backtest reads them.
+
+| Entry gate | Live signal (`Main.hs`, latest signal) | Backtest engine (`Trading.hs`, `simulateEnsembleLongFlatVWithHLChecked`) | Sampled per trial |
+| --- | --- | --- | --- |
+| Directionality (chop, mean-reversion, weak band) | `signalDirectionalitySnapshotWithConfig` with the combo's settings | stub: `const (True, Nothing)` | lookback 12–48 bars, chop efficiency 0.03–0.15, weak-band efficiency 0.20–0.50, weak-band z 0.20–1.00 |
+| Entry-edge headroom | `signalEntryHeadroomOkWithConfig` with the combo's multiple | `signalEntryHeadroomOk` with the default 1.5, then the fee-buffer gate with the combo's multiple | multiple 1.1–2.5 |
+| Regime edge, multi-timeframe consensus, cross-asset, meta-label, funding/open interest | applied when the combo enables them | stubs that always pass | where the optimizer exposes them |
+
+- Both functions call the same `signalRunPostDirectionGates`; the engine passes
+  constants where the live signal passes the real checks. The entry-edge
+  spike, trend and fee-buffer gates read the combo's settings in both, and so
+  does the TA candidate admission (`admitStrategyCandidate`), which the
+  backtest and the live bot share.
+- The headroom difference is small and runs the other way. The fee-buffer gate
+  already requires `edge >= multiple × threshold + cost` with the combo's
+  multiple in both, so the engine's extra default-1.5 check only matters for a
+  multiple below 1.5 with costs under `(1.5 − multiple) × threshold`, where
+  the engine skips an entry the live bot would take.
+- The directionality gate is the material one, and its consequence is on
+  selection, not only on activity. Each combo carries four directionality
+  settings drawn at random that no backtest ever exercised, so the search
+  cannot prefer good values and the walk-forward evidence describes a
+  strategy with different entries from the one that trades.
+- The weak-band rule requires the lookback window's net move to point in the
+  trade's direction (`zScore >= zMin` for a long, `<= -zMin` for a short).
+  A random walk's efficiency over 24 bars is about 0.2, inside the default
+  weak band (0.08–0.35), so the rule vetoes most entries taken against the
+  recent move, which is what a reversion candidate of `ta_best` is. That is
+  consistent with BCH: ten replay entries in thirty days, none live.
+- Two ways restore "backtest what you trade". **(A) The engine applies the
+  directionality gate (and the combo's headroom multiple).** Live behavior does
+  not change; backtests, optimizer trials, threshold sweeps and the periodic
+  re-backtest take fewer entries, and combos whose evidence rested on vetoed
+  entries lose their tier. Prices are the only input needed when no Kalman
+  regime estimate exists, which covers the TA methods (every current pin);
+  exact parity for Kalman-based methods also needs the regime probabilities
+  in the step metadata. **(B) The live signal stops applying a gate the
+  backtest did not validate.** That makes live take the entries the evidence
+  assumed, and loosens a live protection.
+- Recommendation: (A), because it changes no live order and makes the
+  sampled settings count in the search. The gates that need data the backtest does
+  not have (multi-timeframe, cross-asset, meta-label, funding/open interest)
+  cannot be moved into the engine the same way; for those the consistent
+  choice is that automatically adopted combos keep them off until the
+  backtest can evaluate them.
+
+**A measurement to stop quoting.** The daily engineering reviews of 2026-12-12
+to 2026-12-14 still report "0 / 500 combos with `walkForwardSummary`, median
+`tradeCount` 4, cost floor rejects all". Those figures describe the store on the
+host that runs the review (500 combos, statistics unchanged since 2026-06-14, a
+Binance key the venue rejects), not the Hetzner leaderboard above. Production
+selection should be read from the inspection artifacts.
