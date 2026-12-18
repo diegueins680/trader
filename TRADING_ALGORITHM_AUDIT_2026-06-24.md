@@ -381,7 +381,7 @@ backtest reads them.
   backtest did not validate.** That makes live take the entries the evidence
   assumed, and loosens a live protection.
 - Recommendation: (A), because it changes no live order and makes the
-  sampled settings count in the search. The gates that need data the backtest does
+  sampled settings count in the search. It is proposed in #426. The gates that need data the backtest does
   not have (multi-timeframe, cross-asset, meta-label, funding/open interest)
   cannot be moved into the engine the same way; for those the consistent
   choice is that automatically adopted combos keep them off until the
