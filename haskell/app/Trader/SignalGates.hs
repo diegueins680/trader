@@ -19,6 +19,7 @@ module Trader.SignalGates (
     signalCrossAssetCheck,
     signalDirectionalitySnapshot,
     signalDirectionalitySnapshotWithConfig,
+    signalDirectionalityWarmupCloses,
     directionalityWeakBandConfirmed,
     directionalityWeakBandConfirmedWithConfig,
     directionalityWeakBandConfirmedWithPrediction,
@@ -371,6 +372,21 @@ directionalityWindowMetricsWithConfig cfg pricesV t =
                             then 0
                             else net / (stdev * sqrt (fromIntegral (length returns)))
                  in Just DirectionalityWindowMetrics{wmEfficiency = efficiency, wmZScore = zScore}
+
+{- | The closes the directionality window reads before the close at index
+@start@ of @closes@, oldest first: one per lookback bar, taken from @closes@
+and, where those run short, from the end of @earlier@, the closes that precede
+@closes@ itself. A backtest that simulates only the slice from @start@ hands
+them to the gate, so the slice's first bars are judged on the window the live
+signal had rather than on one cut short at the slice boundary.
+-}
+signalDirectionalityWarmupCloses :: SignalGateConfig -> V.Vector Double -> V.Vector Double -> Int -> V.Vector Double
+signalDirectionalityWarmupCloses cfg earlier closes start =
+    let need = max 1 (sgcDirectionalityLookbackBars cfg)
+        skipped = max 0 (min start (V.length closes))
+        fromCloses = V.slice (max 0 (skipped - need)) (min skipped need) closes
+        fromEarlier = V.drop (V.length earlier - (need - V.length fromCloses)) earlier
+     in fromEarlier V.++ fromCloses
 
 returnAt :: V.Vector Double -> Int -> Maybe Double
 returnAt pricesV i

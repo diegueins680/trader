@@ -56,15 +56,18 @@ import qualified Data.Vector as V
 import Trader.Duration (TimeWindow, minuteOfDayFromMs, timeWindowContains)
 import Trader.Kalman3 (KalmanRunV (..), runConstantAcceleration1DVec)
 import Trader.SignalGates (
+    DirectionalitySnapshot (..),
     SignalGateConfig,
     finiteDouble,
     normalizeSignalEntryEdge,
     normalizeSignalThreshold,
+    signalDirectionalitySnapshotWithConfig,
     signalEntryEdgeSpikeConsecutiveOkWithConfig,
     signalEntryEdgeSpikeOk,
     signalEntryFeeBufferOk,
     signalEntryFeeBufferOkWithConfig,
     signalEntryHeadroomOk,
+    signalEntryHeadroomOkWithConfig,
     signalRunPostDirectionGates,
     signalTrendSmaConfirmed,
     signalTrendSmaConfirmedWithConfig,
@@ -137,6 +140,8 @@ data EnsembleConfig = EnsembleConfig
     , ecIntrabarFill :: !IntrabarFill
     , ecMaxPositionSize :: !Double
     , ecSignalGateConfig :: !SignalGateConfig
+    , ecDirectionalityGateHysteresis :: !(Maybe Double)
+    , ecDirectionalityWarmupCloses :: !(V.Vector Double)
     , ecEntryEdgeSpikeAuditOnly :: !Bool
     , ecEntryEdgeSpikeConsecutive :: !Int
     , ecMinSignalToNoise :: !Double
@@ -1525,6 +1530,17 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                     xs
                                          in if countY == 0 then 0 else sumY / fromIntegral countY
 
+                                    -- The closes the directionality gate reads: this slice's own after
+                                    -- the ones the caller says precede it, so the window at the first
+                                    -- bars is the one the live signal had instead of a truncated one.
+                                    directionalityWarmupBars :: Int
+                                    directionalityWarmupBars = V.length (ecDirectionalityWarmupCloses cfg)
+
+                                    directionalityClosesV :: V.Vector Double
+                                    directionalityClosesV
+                                        | directionalityWarmupBars <= 0 = pricesV
+                                        | otherwise = ecDirectionalityWarmupCloses cfg V.++ pricesV
+
                                     returnsV :: V.Vector Double
                                     returnsV =
                                         V.generate stepCount $ \i ->
@@ -2490,7 +2506,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                         not needsEntry || signalEntryEdgeSpikeConsecutiveOkWithConfig (ecSignalGateConfig cfg) (ecEntryEdgeSpikeConsecutive cfg) (ecEntryEdgeSpikeAuditOnly cfg) openThrAdj entryEdgeSample
 
                                                     entryEdgeHeadroomOk =
-                                                        not needsEntry || signalEntryHeadroomOk openThrAdj entryEdgeSample
+                                                        not needsEntry || signalEntryHeadroomOkWithConfig (ecSignalGateConfig cfg) openThrAdj entryEdgeSample
 
                                                     desiredSideEntryGated =
                                                         if entryEdgeSpikeOk && entryEdgeHeadroomOk
@@ -2514,6 +2530,18 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                     priceActionGateOk dir =
                                                         not needsEntry || priceActionOkAt t (gateDirToSide dir)
 
+                                                    -- The live signal's directionality gate on the closes up to this
+                                                    -- bar. The engine has no regime probabilities, which is also the
+                                                    -- live case for methods without a Kalman context.
+                                                    nonDirectionalGate dir =
+                                                        case ecDirectionalityGateHysteresis cfg of
+                                                            Just hysteresis
+                                                                | needsEntry ->
+                                                                    case signalDirectionalitySnapshotWithConfig (ecSignalGateConfig cfg) hysteresis Nothing directionalityClosesV (directionalityWarmupBars + t) (Just dir) of
+                                                                        Just snapshot | dsNonDirectional snapshot -> (False, dsReason snapshot)
+                                                                        _ -> (True, Nothing)
+                                                            _ -> (True, Nothing)
+
                                                     (postGateDir, _postGateReason) =
                                                         signalRunPostDirectionGates
                                                             (sideToGateDir <$> desiredSideEntryGated)
@@ -2524,7 +2552,7 @@ simulateEnsembleLongFlatVWithHLChecked cfg lookback pricesV highsV lowsV kalPred
                                                             cloudGateOk
                                                             priceActionGateOk
                                                             snrOk
-                                                            (const (True, Nothing))
+                                                            nonDirectionalGate
                                                             (True, Nothing)
                                                             (True, Nothing)
                                                             (True, Nothing)

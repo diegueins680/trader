@@ -182,7 +182,7 @@ import Trader.NeuralGovernor (
     neuralGovernorSizingMultiplier,
  )
 import Trader.OnlineStats (Welford (..), emptyWelford, updateWelford, varianceWelford)
-import Trader.Optimization (TuneConfig (..), TuneStats (..), defaultTuneConfig, sweepThresholdWithHLWith)
+import Trader.Optimization (TuneConfig (..), TuneObjective (..), TuneStats (..), defaultTuneConfig, sweepThresholdWithHLWith)
 import Trader.Optimizer.Common (AutoOptimizerScopeSelection (..), OptimizerAdmissionStats (..), autoOptimizerRequiredBarsForSweep, optimizerAdmissionStats, optimizerObjectiveArgs, selectAutoOptimizerScopes, selectAutoOptimizerScopesWithHeadroom)
 import qualified Trader.Optimizer.Common as OptimizerCommon
 import Trader.Optimizer.Merge (MergeArgs (..), runMerge)
@@ -421,6 +421,7 @@ import Trader.SignalGates (
     signalDirectionalitySnapshot,
     signalDirectionalitySnapshotImplWithPrediction,
     signalDirectionalitySnapshotWithConfig,
+    signalDirectionalityWarmupCloses,
     signalEntryEdgeSpikeAuditWarning,
     signalEntryEdgeSpikeAuditWarningInterval,
     signalEntryEdgeSpikeConsecutiveOk,
@@ -772,6 +773,10 @@ main = do
     testSignalGatesPublicSurfaceRegression
     testSignalGateVolTargetPrecedesCloud
     testDecisionParitySharedGatePrecedence
+    testBacktestAppliesLiveDirectionalityGate
+    testBacktestHeadroomReadsConfiguredMultiple
+    testBacktestDirectionalityGateSeesClosesBeforeSlice
+    testSweepFoldsKeepDirectionalityHistory
     testTradingPublicSurfaceRegression
     testKellyLiteBacktestSizingRegression
     testPositionSizeScaleSanityInvariant
@@ -5728,6 +5733,8 @@ sampleEnsembleConfig =
         , ecIntrabarFill = StopFirst
         , ecMaxPositionSize = 1
         , ecSignalGateConfig = defaultSignalGateConfig
+        , ecDirectionalityGateHysteresis = Nothing
+        , ecDirectionalityWarmupCloses = V.empty
         , ecEntryEdgeSpikeAuditOnly = False
         , ecMinSignalToNoise = 0
         , ecSnrSizeWeight = 0
@@ -11409,6 +11416,241 @@ testDecisionParitySharedGatePrecedence = do
     assert
         "backtest consumes the shared volatility gate and blocks the same entry"
         (all ((<= 1e-9) . abs) (brPositions volatilityBlocked))
+
+{- | The backtest engine applies the directionality gate the live signal applies.
+Each fixture has a single forecast, at bar 5, so the only possible entry is
+there, and the four returns before it decide the gate. With the gate off every
+fixture enters. With it on, the engine enters exactly where
+'signalDirectionalitySnapshotWithConfig', the function the live signal calls
+(here without regime probabilities, as for a method with no Kalman context),
+reports no veto.
+-}
+testBacktestAppliesLiveDirectionalityGate :: IO ()
+testBacktestAppliesLiveDirectionalityGate = do
+    let entryBar = 5 :: Int
+        gateCfg = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+        trendUp = pricesFromReturns [0.01, 0.01, 0.01, 0.01, 0.01, 0, 0]
+        chop = pricesFromReturns [0.01, -0.01, 0.01, -0.01, 0.01, 0, 0]
+        weakBandDown = pricesFromReturns [0, -0.02, 0.01, -0.02, 0.01, 0, 0]
+        weakBandUp = pricesFromReturns [0, 0.02, -0.01, 0.02, -0.01, 0, 0]
+        forecasts :: Double -> V.Vector Double -> V.Vector Double
+        forecasts move prices =
+            V.imap (\bar price -> if bar == entryBar then price * (1 + move) else price) (V.init prices)
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecPositioning = LongShort
+                , ecSignalGateConfig = gateCfg
+                }
+        run :: Maybe Double -> Double -> V.Vector Double -> BacktestResult
+        run mHysteresis move prices =
+            let predictions = forecasts move prices
+             in simulateEnsemble
+                    baseCfg{ecDirectionalityGateHysteresis = mHysteresis}
+                    1
+                    prices
+                    prices
+                    prices
+                    predictions
+                    predictions
+                    (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+        liveReason :: Double -> Int -> V.Vector Double -> Maybe String
+        liveReason hysteresis dir prices =
+            signalDirectionalitySnapshotWithConfig gateCfg hysteresis Nothing prices entryBar (Just dir) >>= dsReason
+        long = 0.03 :: Double
+        short = -0.03 :: Double
+        fixtures :: [(String, V.Vector Double, Double, Int, Maybe String)]
+        fixtures =
+            [ ("a steady trend", trendUp, long, 1, Nothing)
+            , ("a choppy window", chop, long, 1, Just "NON_DIRECTIONAL_CHOP")
+            , ("a weak band moving against a long", weakBandDown, long, 1, Just "NON_DIRECTIONAL_WEAK_BAND")
+            , ("a weak band moving with a long", weakBandUp, long, 1, Nothing)
+            , ("a weak band moving with a short", weakBandDown, short, -1, Nothing)
+            , ("a weak band moving against a short", weakBandUp, short, -1, Just "NON_DIRECTIONAL_WEAK_BAND")
+            ]
+    forM_ fixtures $ \(label, prices, move, dir, expectedReason) -> do
+        assert
+            ("without the gate the backtest enters on " ++ label)
+            (entered (run Nothing move prices))
+        assert
+            ("the live directionality gate gives the expected verdict on " ++ label)
+            (liveReason 0 dir prices == expectedReason)
+        assert
+            ("with the gate the backtest enters on " ++ label ++ " exactly when the live gate allows it")
+            (entered (run (Just 0) move prices) == isNothing expectedReason)
+    assert
+        "a non-finite hysteresis is malformed gate evidence for the live signal"
+        (liveReason (0 / 0) 1 trendUp == Just "NON_DIRECTIONAL_MALFORMED")
+    assert
+        "the backtest fails closed on the same malformed evidence"
+        (not (entered (run (Just (0 / 0)) long trendUp)))
+
+{- | The engine's entry-edge headroom check reads the combo's multiple, as the
+live signal's does. A 1.3 % forecast against a 1 % open threshold is 1.3x
+headroom: rejected at the default 1.5x, admitted by a combo that sets 1.2x.
+-}
+testBacktestHeadroomReadsConfiguredMultiple :: IO ()
+testBacktestHeadroomReadsConfiguredMultiple = do
+    let prices = V.fromList [100 :: Double, 100, 100, 100, 100]
+        predictions = V.imap (\bar price -> if bar == (2 :: Int) then price * 1.013 else price) (V.init prices)
+        cfgWith multiple =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.01
+                , ecCloseThreshold = 0.005
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = defaultSignalGateConfig{sgcEntryEdgeHeadroomMultiple = multiple}
+                }
+        run :: Double -> BacktestResult
+        run multiple =
+            simulateEnsemble (cfgWith multiple) 1 prices prices prices predictions predictions (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+    assert "the default 1.5x headroom rejects a 1.3x entry edge" (not (entered (run 1.5)))
+    assert "a combo's 1.2x headroom multiple admits the same entry" (entered (run 1.2))
+    assert "a combo's 2x headroom multiple rejects it" (not (entered (run 2)))
+
+{- | A backtest that simulates a slice of a series hands the directionality
+gate the closes before the slice, so the slice's first bars are judged on the
+window the live signal had at those bars. Left alone the window restarts at
+the slice boundary: two rising bars that open a slice read as a clean trend
+when the falling bars before them make the four-bar window choppy, and two
+offsetting bars read as chop when the bars before them make it a trend.
+-}
+testBacktestDirectionalityGateSeesClosesBeforeSlice :: IO ()
+testBacktestDirectionalityGateSeesClosesBeforeSlice = do
+    let entryBar = 6 :: Int
+        sliceStart = 4 :: Int
+        gateCfg = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+        chopBeforeSlice = pricesFromReturns [0, 0, -0.02, -0.02, 0.02, 0.02, 0.02, 0.02]
+        trendBeforeSlice = pricesFromReturns [0.02, 0.02, 0.02, 0.02, 0.01, -0.01, 0.02, 0.02]
+        warmupAt :: V.Vector Double -> Int -> V.Vector Double
+        warmupAt = signalDirectionalityWarmupCloses gateCfg V.empty
+        forecastsAt :: Int -> V.Vector Double -> V.Vector Double
+        forecastsAt bar prices =
+            V.imap (\i price -> if i == bar then price * 1.03 else price) (V.init prices)
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = gateCfg
+                , ecDirectionalityGateHysteresis = Just 0
+                }
+        run :: V.Vector Double -> Int -> V.Vector Double -> BacktestResult
+        run warmup bar prices =
+            let predictions = forecastsAt bar prices
+             in simulateEnsemble
+                    baseCfg{ecDirectionalityWarmupCloses = warmup}
+                    1
+                    prices
+                    prices
+                    prices
+                    predictions
+                    predictions
+                    (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+        verdictAt :: V.Vector Double -> Int -> Int -> Maybe DirectionalitySnapshot
+        verdictAt prices bar dir =
+            signalDirectionalitySnapshotWithConfig gateCfg 0 Nothing prices bar (Just dir)
+        fixtures :: [(String, V.Vector Double, Bool)]
+        fixtures =
+            [ ("falling bars before a slice that opens with two rising bars", chopBeforeSlice, False)
+            , ("a trend before a slice that opens with two offsetting bars", trendBeforeSlice, True)
+            ]
+    forM_ fixtures $ \(label, prices, liveAllows) -> do
+        let lastBar = V.length prices - 1
+            sliceCloses = V.drop sliceStart prices
+            sliceBar = entryBar - sliceStart
+        assert
+            ("the live gate's verdict on " ++ label)
+            (isNothing (verdictAt prices entryBar 1 >>= dsReason) == liveAllows)
+        assert
+            ("the whole series enters exactly when the live gate allows it on " ++ label)
+            (entered (run V.empty entryBar prices) == liveAllows)
+        assert
+            ("a slice with the closes before it decides like the whole series on " ++ label)
+            (entered (run (warmupAt prices sliceStart) sliceBar sliceCloses) == liveAllows)
+        assert
+            ("a slice without them restarts the window and decides the other way on " ++ label)
+            (entered (run V.empty sliceBar sliceCloses) /= liveAllows)
+        forM_ [0 .. lastBar] $ \start ->
+            forM_ [0 .. lastBar - start] $ \bar ->
+                forM_ [1, -1] $ \dir ->
+                    assert
+                        ("bar " ++ show bar ++ " of the slice from " ++ show start ++ " reads the full-series window on " ++ label)
+                        ( verdictAt (warmupAt prices start V.++ V.drop start prices) (V.length (warmupAt prices start) + bar) dir
+                            == verdictAt prices (start + bar) dir
+                        )
+        forM_ [0 .. lastBar] $ \outer ->
+            forM_ [0 .. lastBar - outer] $ \inner ->
+                assert
+                    ("a fold " ++ show inner ++ " closes into the slice from " ++ show outer ++ " extends that slice's warm-up on " ++ label)
+                    ( signalDirectionalityWarmupCloses gateCfg (warmupAt prices outer) (V.drop outer prices) inner
+                        == warmupAt prices (outer + inner)
+                    )
+
+{- | The threshold sweep scores each walk-forward fold on a slice of the tune
+window, and each fold keeps the directionality history before it. Here the
+second fold opens with two rising bars after two falling ones: a choppy
+four-bar window the gate rejects, though the fold's own two bars alone would
+read as a trend. The fold must end exactly where a fold with no forecast ends.
+-}
+testSweepFoldsKeepDirectionalityHistory :: IO ()
+testSweepFoldsKeepDirectionalityHistory = do
+    let closes :: [Double]
+        closes = V.toList (pricesFromReturns [0, 0, -0.02, -0.02, 0.02, 0.02, 0.02, 0.02])
+        noForecast :: [Double]
+        noForecast = init closes
+        forecastAtBarSix :: [Double]
+        forecastAtBarSix = zipWith (\bar price -> if bar == (6 :: Int) then price * 1.03 else price) [0 ..] noForecast
+        tuneCfg =
+            (defaultTuneConfig 252)
+                { tcObjective = TuneFinalEquity
+                , tcWalkForwardFolds = 2
+                , tcWalkForwardEmbargoBars = 0
+                , tcMinRoundTrips = 0
+                , tcMaxThresholdCandidates = 0
+                }
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+                }
+        foldScores :: Maybe Double -> [Double] -> Either String [Double]
+        foldScores mHysteresis preds =
+            fmap
+                (\(_openThr, _closeThr, _bt, stats) -> tsFoldScores stats)
+                ( sweepThresholdWithHLWith
+                    tuneCfg
+                    MethodBoth
+                    baseCfg{ecDirectionalityGateHysteresis = mHysteresis}
+                    closes
+                    closes
+                    closes
+                    preds
+                    preds
+                    (Nothing :: Maybe [StepMeta])
+                )
+    case (foldScores (Just 0) noForecast, foldScores Nothing forecastAtBarSix, foldScores (Just 0) forecastAtBarSix) of
+        (Right [_, idle], Right [_, ungated], Right [_, gated]) -> do
+            assert "without the gate the second fold takes the entry and gains" (ungated > idle + 1e-6)
+            assert "with the gate the second fold sees the falling bars before it and stays flat" (abs (gated - idle) < 1e-12)
+        other -> assert ("the sweep scores two folds for each run: " ++ show other) False
 
 testSignalDirectionalityLiveSemanticsRegression :: IO ()
 testSignalDirectionalityLiveSemanticsRegression = do
