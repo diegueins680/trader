@@ -5,7 +5,7 @@
     "haskell/app/Trader/App/GracefulShutdown.hs": "dfc7c4fec0d43936a186c01d0ae31141b32e009b0bd5c0f03bc6524a8ab68fcf",
     "haskell/app/Trader/App/AsyncJobAdmission.hs": "2a37ca08029402e5da998cdc2542813b6b3c392a275cc758345c4ff30a5aef5e",
     "haskell/app/Trader/App/BacktestGate.hs": "b5a29c188b465fb6a1d7b94b53d958369405045733f45ce430a8a013496bade0",
-    "haskell/app/Main.hs": "f598892552d82ac724dfcafe6e0240fdf48aa0c7fe71d07fa7e7e78c2597906f",
+    "haskell/app/Main.hs": "5632c8d0e79af3c265244732d7bfeda1b4ee794d848846ff5442e101495c3714",
     "haskell/trader.cabal": "f40e61af1b69424829595bbe7e506157086f8b45814ae213d14f8e7e0f4b3d75",
     "haskell/test/TestMain.hs": "7ec6bcd65a6e5e6a59fdb6ff18db061ba1d19e8539bf9f8ea1d0164cf3b64682",
     "haskell/test/Trader/Test/DrainPool.hs": "80c310115e97a338062f02bb0176e85c100b79a33d886653f78bddd7a4186430",
