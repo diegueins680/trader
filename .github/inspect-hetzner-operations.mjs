@@ -46,13 +46,41 @@ const attempt = async (key, action) => {
   result.durationsMs[key] = Math.round(performance.now() - startedAt);
 };
 await attempt("health", () => request("/health"));
-await attempt("ready", () => request("/ready"));
+// `/ready` answers 503 while the live auto-start loop re-reads the venue's positions:
+// every cycle revokes readiness before that scan and publishes it again when the scan
+// returns, and a failed scan leaves it revoked until the next cycle. One sample can land
+// in that window, so the endpoint is polled until it reports ready or two cycles have
+// passed. Only that 503 answer is retried; any other failure is reported at once.
+await attempt("ready", async () => {
+  // The cycle length as the server reads it (TRADER_BOT_COMBOS_POLL_SEC, 30 s unless set to 5 or more).
+  const cycleRaw = (env.TRADER_BOT_COMBOS_POLL_SEC ?? "").trim();
+  const cycleSec = /^\d{1,6}$/.test(cycleRaw) && Number(cycleRaw) >= 5 ? Number(cycleRaw) : 30;
+  // Two cycles plus slack, at most 150 s. This script's own test sets a shorter wait.
+  const waitMs = /^\d{1,6}$/.test(env.TRADER_INSPECT_READY_WAIT_MS ?? "") ? Number(env.TRADER_INSPECT_READY_WAIT_MS) : Math.min(150, 2 * cycleSec + 10) * 1000;
+  const startedAt = performance.now();
+  const notReady = new Map();
+  for (let samples = 1, delayMs = 250; ; samples += 1, delayMs = Math.min(2000, delayMs * 2)) {
+    const response = await fetch(apiBase + "/ready", { headers, signal: AbortSignal.timeout(30000) });
+    if (!response.ok && response.status !== 503) throw Error(`HTTP ${response.status} on /ready`);
+    const body = await response.json();
+    const status = typeof body?.status === "string" && /^[a-z][a-z_]{0,39}$/.test(body.status) ? body.status : "unknown";
+    const ready = response.ok && body?.ready === true;
+    if (!ready) notReady.set(status, (notReady.get(status) ?? 0) + 1);
+    // Stop at the first ready answer, or when the next sample would start after the wait.
+    if (ready || performance.now() - startedAt + delayMs > waitMs) {
+      const flag = value => typeof value === "boolean" ? value : null;
+      return { status, ready, draining: flag(body?.draining), botRecoveryReady: flag(body?.botRecoveryReady), samples, waitMs, notReady: Object.fromEntries(notReady) };
+    }
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+});
 result.configuration = Object.fromEntries([
   "TRADER_SERVER_ROLE", "TRADER_BOT_TRADE", "TRADER_BINANCE_LIVE", "TRADER_BOT_AUTOSTART",
   "TRADER_OPTIMIZER_ENABLED", "TRADER_OPTIMIZER_EVERY_SEC", "TRADER_OPTIMIZER_TIMEOUT_SEC",
   "TRADER_BOT_NEURAL_GOVERNOR_ENABLED", "TRADER_BOT_NEURAL_GOVERNOR_ROLLOUT_MODE",
   "TRADER_OPTIMIZER_TRIALS", "TRADER_OPTIMIZER_OBJECTIVE", "TRADER_OPTIMIZER_TRIAL_HEAP_CAP",
   "TRADER_OPTIMIZER_MIN_WF_SHARPE_MEAN", "TRADER_OPTIMIZER_MAX_WF_SHARPE_STD", "TRADER_OPTIMIZER_WF_SHARPE_TRIALS_HAIRCUT",
+  "TRADER_OPTIMIZER_HYPERBAND", "TRADER_OPTIMIZER_HYPERBAND_SEED_BUDGET", "TRADER_BOT_COMBOS_POLL_SEC",
   "TRADER_TOP_COMBOS_BACKTEST_ENABLED", "TRADER_TOP_COMBOS_SYNC_EVERY_SEC",
   "TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP", "TRADER_BOT_MAX_GROSS_EXPOSURE", "TRADER_BOT_SYMBOLS", "TRADER_PORTFOLIO_AUTO_GRADUATE_STARTED_AT_MS",
   "TRADER_PORTFOLIO_SELECTOR_ROLLOUT_MODE", "TRADER_PORTFOLIO_AUTO_GRADUATE_MIN_DAILY_OBSERVATIONS",
@@ -322,10 +350,11 @@ const journalFiles = async () => {
   await walk(env.TRADER_JOURNAL_DIR);
   return files.sort((a, b) => b.mtime - a.mtime);
 };
+const journalTailBytes = 8 * 1024 * 1024;
 async function* journalEvents(file) {
   const handle = await open(file.name);
   try {
-    const length = Math.min(file.size, 8 * 1024 * 1024);
+    const length = Math.min(file.size, journalTailBytes);
     const buffer = Buffer.alloc(length);
     await handle.read(buffer, 0, length, file.size - length);
     const lines = buffer.toString("utf8").split("\n");
@@ -369,9 +398,11 @@ await attempt("journal", async () => {
 // `runs` sums the per-run record summaries the auto-optimizer journals for each
 // attempt, whatever its outcome (merged, process failed, merge failed): a trial is
 // counted once, under the first gate it failed, and a walk-forward Sharpe-mean
-// rejection already includes the multiple-testing haircut. `trialCounts` are the
-// per-scope trial counts that size that haircut, and `recentAdmissions` shows how
-// far above the floor the admitted combos sit.
+// rejection already includes the multiple-testing haircut. `byAttempt` covers the
+// newest three journal files and `byProcess` gives the same sums for each of the
+// newest twelve server processes. `trialCounts` are the per-scope trial counts that
+// size that haircut, and `recentAdmissions` shows how far above the floor the
+// admitted combos sit.
 await attempt("optimizerSelection", async () => {
   const finite = value => typeof value === "number" && Number.isFinite(value);
   const rounded = value => Number(value.toPrecision(4));
@@ -388,34 +419,64 @@ await attempt("optimizerSelection", async () => {
     trialsHaircut: setting("TRADER_OPTIMIZER_WF_SHARPE_TRIALS_HAIRCUT"),
   };
   const summaryKeys = ["records", "eligible", "activityFiltered", "exposureFiltered", "openThresholdFiltered", "minEdgeFiltered", "sharpeFiltered", "calmarFiltered", "walkForwardMissing", "walkForwardSharpeMeanFiltered", "walkForwardSharpeStdFiltered", "recoveryFiltered", "timeouts"];
-  const attempts = new Map();
-  const bucket = name => {
+  const count = value => finite(value) && value > 0 ? value : 0;
+  const tally = () => ({ attempts: new Map(), fromMs: null, toMs: null });
+  const bucket = (attempts, name) => {
     const label = typeof name === "string" && /^[a-z][a-z0-9-]{0,39}$/.test(name) ? name : "unknown";
     const key = attempts.has(label) || attempts.size < 6 ? label : "other";
-    if (!attempts.has(key)) attempts.set(key, { runs: 0, runsWithAdmission: 0, failedRuns: 0, mergeFailedRuns: 0, admitted: 0, ...Object.fromEntries(summaryKeys.map(name => [name, 0])) });
+    if (!attempts.has(key)) attempts.set(key, { runs: 0, runsWithAdmission: 0, runsWithEligible: 0, runsWithNewerCombo: 0, failedRuns: 0, mergeFailedRuns: 0, admitted: 0, ...Object.fromEntries(summaryKeys.map(name => [name, 0])) });
     return attempts.get(key);
   };
-  const count = value => finite(value) && value > 0 ? value : 0;
-  let fromMs = null, toMs = null;
-  for (const file of (await journalFiles()).slice(0, 3)) {
-    for await (const event of journalEvents(file)) {
-      const type = event.type;
-      const processFailed = type === "optimizer.auto.run_failed", mergeFailed = type === "optimizer.auto.merge_failed";
-      if (!processFailed && !mergeFailed && type !== "optimizer.auto.admitted" && type !== "optimizer.auto.no_admission") continue;
-      if (finite(event.atMs)) { fromMs = Math.min(fromMs ?? event.atMs, event.atMs); toMs = Math.max(toMs ?? event.atMs, event.atMs); }
-      // A failed outcome carries its attempt and record summary at the top level, a merged one under `details`.
-      const outcome = processFailed || mergeFailed ? event : event.details ?? {};
-      const slot = bucket(outcome.attempt);
-      if (processFailed) slot.failedRuns += 1;
-      else if (mergeFailed) slot.mergeFailedRuns += 1;
-      else {
-        slot.runs += 1;
-        if (type === "optimizer.auto.admitted") slot.runsWithAdmission += 1;
-        slot.admitted += count(outcome.admission?.admittedCount);
-      }
-      // Trials of a failed attempt were scored against the same gates, so they count too.
-      for (const key of summaryKeys) slot[key] += count(outcome.recordsSummary?.[key]);
+  const add = (into, event) => {
+    const type = event.type;
+    const processFailed = type === "optimizer.auto.run_failed", mergeFailed = type === "optimizer.auto.merge_failed";
+    if (!processFailed && !mergeFailed && type !== "optimizer.auto.admitted" && type !== "optimizer.auto.no_admission") return;
+    if (finite(event.atMs)) { into.fromMs = Math.min(into.fromMs ?? event.atMs, event.atMs); into.toMs = Math.max(into.toMs ?? event.atMs, event.atMs); }
+    // A failed outcome carries its attempt and record summary at the top level, a merged one under `details`.
+    const outcome = processFailed || mergeFailed ? event : event.details ?? {};
+    const slot = bucket(into.attempts, outcome.attempt);
+    if (processFailed) slot.failedRuns += 1;
+    else if (mergeFailed) slot.mergeFailedRuns += 1;
+    else {
+      slot.runs += 1;
+      // "Admitted" is the journal's own count: board UUIDs present after the merge and absent
+      // before it. The merge has other inputs than the run's trials, so it can be positive
+      // when no trial was eligible. The two counters after it are the ones that need a new trial.
+      if (type === "optimizer.auto.admitted") slot.runsWithAdmission += 1;
+      slot.admitted += count(outcome.admission?.admittedCount);
+      if (count(outcome.recordsSummary?.eligible) > 0) slot.runsWithEligible += 1;
+      const newestBefore = outcome.admission?.newestBeforeMs, newestAfter = outcome.admission?.newestAfterMs;
+      if (finite(newestAfter) && (!finite(newestBefore) || newestAfter > newestBefore)) slot.runsWithNewerCombo += 1;
     }
+    // Trials of a failed attempt were scored against the same gates, so they count too.
+    for (const key of summaryKeys) slot[key] += count(outcome.recordsSummary?.[key]);
+  };
+  // The server's own mark on a board row whose backtest did not use stop-first fills.
+  const takeProfitFirst = combo => Array.isArray(combo.processing?.reasons) && combo.processing.reasons.includes("intrabar-take-profit-first");
+  const files = await journalFiles();
+  const overall = tally();
+  for (const file of files.slice(0, 3)) for await (const event of journalEvents(file)) add(overall, event);
+  // The same sums for each of the newest server processes, so a deploy can be compared with
+  // the one before it. A process writes one journal file, named after its start time.
+  const processes = files
+    .map(file => ({ file, startedAtMs: Number(/^trader-(\d{13})\.jsonl$/.exec(path.basename(file.name))?.[1] ?? NaN) }))
+    .filter(entry => Number.isFinite(entry.startedAtMs))
+    .sort((a, b) => b.startedAtMs - a.startedAtMs)
+    .slice(0, 12);
+  const byProcess = [];
+  for (const [index, { file, startedAtMs }] of processes.entries()) {
+    const own = tally();
+    for await (const event of journalEvents(file)) add(own, event);
+    // A process ended when the next one started; the newest is still running.
+    const endedAtMs = index === 0 ? null : processes[index - 1].startedAtMs;
+    // Combos on the board today that were created while this process ran, and how many of
+    // them were backtested with take-profit-first intrabar fills, which adoption refuses.
+    const created = result.leaderboard?.error ? null : boardCombos.filter(combo => finite(combo.createdAtMs) && combo.createdAtMs >= startedAtMs && (endedAtMs == null || combo.createdAtMs < endedAtMs));
+    byProcess.push({
+      startedAtMs, endedAtMs, partial: file.size > journalTailBytes, fromMs: own.fromMs, toMs: own.toMs,
+      boardCombosCreated: created?.length ?? null, boardCombosCreatedTakeProfitFirst: created?.filter(takeProfitFirst).length ?? null,
+      byAttempt: Object.fromEntries(own.attempts),
+    });
   }
   // Trial counts as last stored, one small text file per symbol and interval; the
   // server decays them linearly over the backtest window when it reads them.
@@ -466,12 +527,12 @@ await attempt("optimizerSelection", async () => {
       marginsAtRequestedFolds.push((mean - floor) / deviation * Math.sqrt(folds));
     }
     return {
-      days, count: recent.length, tiers, withWalkForward: means.length, sharpeMean: quantiles(means), sharpeStd: quantiles(deviations),
+      days, count: recent.length, tiers, takeProfitFirst: recent.filter(takeProfitFirst).length, withWalkForward: means.length, sharpeMean: quantiles(means), sharpeStd: quantiles(deviations),
       marginOverStd: quantiles(margins), requestedFolds: quantiles(requestedFolds, value => value), marginInStandardErrorsAtRequestedFolds: quantiles(marginsAtRequestedFolds),
     };
   };
   return {
-    gate, runs: { fromMs, toMs, byAttempt: Object.fromEntries(attempts) }, trialCounts: await trialCounts(),
+    gate, runs: { fromMs: overall.fromMs, toMs: overall.toMs, byAttempt: Object.fromEntries(overall.attempts), byProcess }, trialCounts: await trialCounts(),
     wfFloor: floor, recentAdmissions: result.leaderboard?.error ? null : [1, 7, 30].map(recentAdmissions),
   };
 });
