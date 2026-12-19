@@ -194,7 +194,6 @@ import Trader.Binance (
     BinanceTrade (..),
     BookTickerQuote (..),
     FuturesAlgoOpenOrder (..),
-    FuturesMarketSnapshot,
     FuturesPositionRisk (..),
     Kline (..),
     OrderSide (..),
@@ -30555,33 +30554,30 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
             MakerRestLocked -> False
 
     -- The entry was admitted before a released rest that can last minutes, so
-    -- the market fallback after it is admitted again on a fresh snapshot. An
-    -- unreadable snapshot refuses the fallback.
-    freshMarketRiskVeto :: OrderSide -> Double -> IO (Maybe String)
-    freshMarketRiskVeto side qty = do
+    -- the market fallback after it is admitted again on a fresh snapshot
+    -- (Nothing: market-risk admission is off). An unreadable snapshot raises,
+    -- as it does for the first admission, so no order is sent.
+    freshMarketRiskDecision :: OrderSide -> Double -> IO (Maybe MarketRiskDecision)
+    freshMarketRiskDecision side qty = do
         riskConfig <- loadMarketRiskConfig
         if not (mrcEnabled riskConfig)
             then pure Nothing
             else do
-                fetched <- trySync ((,) <$> fetchFuturesMarketSnapshot env sym "5m" <*> getBinanceTimestampMs env) :: IO (Either SomeException (FuturesMarketSnapshot, Int64))
-                pure $
-                    case fetched of
-                        Left ex -> Just ("market snapshot unavailable: " ++ shortErr ex)
-                        Right (snapshot, nowMs) ->
-                            let decision =
-                                    marketRiskDecision
-                                        riskConfig
-                                        MarketRiskInput
-                                            { mriNowMs = nowMs
-                                            , mriDirection = case side of
-                                                Buy -> 1
-                                                Sell -> -1
-                                            , mriQuantity = qty
-                                            , mriPredictedPrice = lsSizingNext sig
-                                            , mriMinimumEdge = lsOpenThreshold sig
-                                            }
-                                        snapshot
-                             in if mrdAllowed decision then Nothing else Just (marketRiskSummary decision)
+                snapshot <- fetchFuturesMarketSnapshot env sym "5m"
+                nowMs <- getBinanceTimestampMs env
+                pure . Just $
+                    marketRiskDecision
+                        riskConfig
+                        MarketRiskInput
+                            { mriNowMs = nowMs
+                            , mriDirection = case side of
+                                Buy -> 1
+                                Sell -> -1
+                            , mriQuantity = qty
+                            , mriPredictedPrice = lsSizingNext sig
+                            , mriMinimumEdge = lsOpenThreshold sig
+                            }
+                        snapshot
 
     makerPollUs :: Int
     makerPollUs = max 1000 (argExecutionMakerPollMs args * 1000)
@@ -30779,13 +30775,18 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                             resultFrom mi msg =
                                 let out0 = baseOut{aorSent = True, aorClientOrderId = Just cid, aorMessage = msg}
                                  in pure (maybe out0 (`applyOrderInfo` out0) mi)
-                            -- The fallbacks after the rest: see 'freshMarketRiskVeto'.
+                            -- The fallbacks after the rest: see 'freshMarketRiskDecision'. The
+                            -- fresh decision is the order's market-risk evidence either way.
                             restFallback reason
                                 | restReleased && argExecutionMakerFallbackMarket args = do
-                                    veto <- freshMarketRiskVeto side qty
-                                    case veto of
-                                        Just evidence -> pure baseOut{aorMessage = "No order: maker entry " ++ reason ++ "; market fallback refused: " ++ evidence ++ "."}
-                                        Nothing -> fallback reason
+                                    mDecision <- freshMarketRiskDecision side qty
+                                    case mDecision of
+                                        Just decision
+                                            | not (mrdAllowed decision) ->
+                                                pure baseOut{aorMarketRisk = Just decision, aorMessage = "No order: maker entry " ++ reason ++ "; market fallback refused: " ++ marketRiskSummary decision ++ "."}
+                                        _ -> do
+                                            out <- fallback reason
+                                            pure out{aorMarketRisk = mDecision <|> aorMarketRisk out}
                                 | otherwise = fallback reason
                         -- Leftover post-only orders from an interrupted earlier attempt would
                         -- fill later on top of this entry; clear them before posting a new one.
@@ -31212,11 +31213,13 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                         else do
                                             cancelProtectionOrders
                                             out <- sendMarketOrderWithMaker mSf True sideLabel side (Just qty) Nothing Nothing
-                                            let separator = if null (aorMessage out) then "" else " "
+                                            -- A market fallback after a released rest carries its own, fresher decision.
+                                            let finalDecision = fromMaybe decision (aorMarketRisk out)
+                                                separator = if null (aorMessage out) then "" else " "
                                             pure
                                                 out
-                                                    { aorMarketRisk = Just decision
-                                                    , aorMessage = aorMessage out ++ separator ++ "[" ++ evidence ++ "]"
+                                                    { aorMarketRisk = Just finalDecision
+                                                    , aorMessage = aorMessage out ++ separator ++ "[" ++ marketRiskSummary finalDecision ++ "]"
                                                     }
 
                     -- A filled entry without its stop is the worst state this path can
