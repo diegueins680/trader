@@ -194,6 +194,7 @@ import Trader.Binance (
     BinanceTrade (..),
     BookTickerQuote (..),
     FuturesAlgoOpenOrder (..),
+    FuturesMarketSnapshot,
     FuturesPositionRisk (..),
     Kline (..),
     OrderSide (..),
@@ -15844,17 +15845,30 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
         -- at once, so other bots count it while this candle's unlocked work runs.
         publishReconciled st' = withMVar lock (\_ -> publish st')
         -- A post-only entry rests for minutes; holding the fleet lock that long
-        -- would stall every other bot's candle, exits included. The entry is
-        -- reserved first, so the bots that run meanwhile count it against the
-        -- fleet caps, and the lock is taken back before this candle publishes.
+        -- would stall every other bot's candle, exits included. The placement
+        -- calls @releaseNow@ when its rest begins (after the decision, the funds
+        -- and risk checks and the post); the entry is reserved first, so the bots
+        -- that run meanwhile count it against the fleet caps. The lock is taken
+        -- back only once the whole placement has returned, its protection orders
+        -- included, and before this candle publishes.
         restingTenant = botTenantKey st
         restingSym = normalizeSymbol (botSymbol st)
         clearResting =
             atomicModifyIORef' (bcRestingEntryExposure ctrl) (\rs -> ([x | x@(t, sym, _) <- rs, t /= restingTenant || sym /= restingSym], ()))
         reserveResting signedExposure =
             atomicModifyIORef' (bcRestingEntryExposure ctrl) (\rs -> ((restingTenant, restingSym, signedExposure) : rs, ()))
-        restOutsideLock signedExposure =
-            bracket_ (reserveResting signedExposure >> release) (acquire `finally` clearResting)
+        restOutsideLock signedExposure placement = do
+            restingRef <- newIORef False
+            let releaseNow = mask_ $ do
+                    resting <- readIORef restingRef
+                    unless resting $ do
+                        reserveResting signedExposure
+                        writeIORef restingRef True
+                        release
+                retake = do
+                    resting <- readIORef restingRef
+                    when resting (acquire `finally` clearResting)
+            placement releaseNow `finally` retake
     r <-
         if draining
             then pure (Right st)
@@ -15866,10 +15880,11 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
             pure st{botError = Just (show ex), botUpdatedAtMs = now, botLastOpenTime = kOpenTime k}
 
 {- | Applies one closed candle; @acquireEntryLock@ is run once, just before the other bots' exposure is read,
-@restOutsideEntryLock@ runs a resting post-only entry with that lock released and the entry reserved,
+@restOutsideEntryLock@ runs an entry placement that may release that lock while its post-only order rests
+(the entry is reserved meanwhile, and the lock is retaken after the placement returns),
 and @publishReconciled@ publishes a position or size the exchange reconcile changed (see 'botApplyKlineSafe').
 -}
-botApplyKline :: IO () -> (Double -> IO ApiOrderResult -> IO ApiOrderResult) -> (BotState -> IO ()) -> Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
+botApplyKline :: IO () -> (Double -> (IO () -> IO ApiOrderResult) -> IO ApiOrderResult) -> (BotState -> IO ()) -> Maybe OpsStore -> Metrics -> Maybe Journal -> Maybe Webhook -> TopCombosBacktestCtx -> BotController -> BotState -> Kline -> IO BotState
 botApplyKline acquireEntryLock restOutsideEntryLock publishReconciled mOps metrics mJournal mWebhook topCombosCtx ctrl st0 k = do
     now <- getTimestampMs
     (st, exchangeCloseEq) <- reconcileBotPositionWithExchange mOps mJournal now st0 k
@@ -16932,7 +16947,13 @@ botApplyKline acquireEntryLock restOutsideEntryLock publishReconciled mOps metri
                         o <-
                             if argPositioning args == LongShort && closeOnlySwitch
                                 then placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st)
-                                else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) (MakerRestReleased (restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize)))
+                                else
+                                    -- Only an entry from flat may rest outside the fleet lock: during a
+                                    -- reversal this bot's published state still shows the closed position,
+                                    -- which the other bots would net against the reservation.
+                                    if prevPos == 0
+                                        then restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize) (placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestReleased)
+                                        else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
                         let opSide =
                                 if desiredPosWanted > prevPos
                                     then "BUY"
@@ -30350,15 +30371,18 @@ entryScaleForSignal args market sig =
 {- | How a futures post-only entry waits for its fill. 'MakerRestLocked' waits
 with the caller's locks still held (a startup entry holds the fleet entry
 lock; a manual trade holds an HTTP request), so the rest is capped at
-'makerLockedRestCapSec'. 'MakerRestReleased' runs the wait, and the market
-fallback after it, inside the given action, which releases the fleet entry
-lock for the duration; the rest may then run the configured
-@--execution-maker-timeout-sec@, up to a quarter of the bar interval so the
-bot never sleeps through its own next candle.
+'makerLockedRestCapSec'. 'MakerRestReleased' runs the given action when the
+rest begins, which releases the fleet entry lock until the whole placement
+(protection orders included) has returned; the rest may then run the
+configured @--execution-maker-timeout-sec@, up to a quarter of the bar
+interval so the bot never sleeps through its own next candle. A partial fill
+ends any rest at once, so the filled quantity gets its protection orders, and
+a market fallback after a released rest is re-admitted on a fresh market-risk
+snapshot.
 -}
 data MakerRest
     = MakerRestLocked
-    | MakerRestReleased (IO ApiOrderResult -> IO ApiOrderResult)
+    | MakerRestReleased (IO ())
 
 -- | Longest post-only rest while the caller's locks stay held (the pre-release default).
 makerLockedRestCapSec :: Double
@@ -30516,16 +30540,48 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
     -- The futures post-only rest: see 'MakerRest'.
     postOnlyRestUs :: Int
     postOnlyRestUs =
-        let released = case makerRest of
-                MakerRestReleased _ -> True
-                MakerRestLocked -> False
-         in floor (makerRestSeconds (argExecutionMakerTimeoutSec args) (parseIntervalSeconds (argInterval args)) released * 1000000)
+        floor (makerRestSeconds (argExecutionMakerTimeoutSec args) (parseIntervalSeconds (argInterval args)) restReleased * 1000000)
 
     restWith :: IO ApiOrderResult -> IO ApiOrderResult
     restWith =
         case makerRest of
-            MakerRestReleased run -> run
+            MakerRestReleased releaseNow -> (releaseNow >>)
             MakerRestLocked -> id
+
+    restReleased :: Bool
+    restReleased =
+        case makerRest of
+            MakerRestReleased _ -> True
+            MakerRestLocked -> False
+
+    -- The entry was admitted before a released rest that can last minutes, so
+    -- the market fallback after it is admitted again on a fresh snapshot. An
+    -- unreadable snapshot refuses the fallback.
+    freshMarketRiskVeto :: OrderSide -> Double -> IO (Maybe String)
+    freshMarketRiskVeto side qty = do
+        riskConfig <- loadMarketRiskConfig
+        if not (mrcEnabled riskConfig)
+            then pure Nothing
+            else do
+                fetched <- trySync ((,) <$> fetchFuturesMarketSnapshot env sym "5m" <*> getBinanceTimestampMs env) :: IO (Either SomeException (FuturesMarketSnapshot, Int64))
+                pure $
+                    case fetched of
+                        Left ex -> Just ("market snapshot unavailable: " ++ shortErr ex)
+                        Right (snapshot, nowMs) ->
+                            let decision =
+                                    marketRiskDecision
+                                        riskConfig
+                                        MarketRiskInput
+                                            { mriNowMs = nowMs
+                                            , mriDirection = case side of
+                                                Buy -> 1
+                                                Sell -> -1
+                                            , mriQuantity = qty
+                                            , mriPredictedPrice = lsSizingNext sig
+                                            , mriMinimumEdge = lsOpenThreshold sig
+                                            }
+                                        snapshot
+                             in if mrdAllowed decision then Nothing else Just (marketRiskSummary decision)
 
     makerPollUs :: Int
     makerPollUs = max 1000 (argExecutionMakerPollMs args * 1000)
@@ -30723,6 +30779,14 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                             resultFrom mi msg =
                                 let out0 = baseOut{aorSent = True, aorClientOrderId = Just cid, aorMessage = msg}
                                  in pure (maybe out0 (`applyOrderInfo` out0) mi)
+                            -- The fallbacks after the rest: see 'freshMarketRiskVeto'.
+                            restFallback reason
+                                | restReleased && argExecutionMakerFallbackMarket args = do
+                                    veto <- freshMarketRiskVeto side qty
+                                    case veto of
+                                        Just evidence -> pure baseOut{aorMessage = "No order: maker entry " ++ reason ++ "; market fallback refused: " ++ evidence ++ "."}
+                                        Nothing -> fallback reason
+                                | otherwise = fallback reason
                         -- Leftover post-only orders from an interrupted earlier attempt would
                         -- fill later on top of this entry; clear them before posting a new one.
                         _ <- trySync (cancelFuturesOpenOrdersByClientPrefix env sym "trader_mkr_") :: IO (Either SomeException Int)
@@ -30759,14 +30823,14 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                         | statusOf (Just info) == Just "filled" -> resultFrom (Just info) "Maker order filled."
                                         | maybe False terminalUnfilled (statusOf (Just info)) ->
                                             if filledOf (Just info) > 0
-                                                then resultFrom (Just info) "Maker order partially filled at timeout; remainder canceled."
-                                                else fallback "timed out unfilled"
+                                                then resultFrom (Just info) "Maker order partially filled; remainder canceled."
+                                                else restFallback "timed out unfilled"
                                         | attempts > 1 -> threadDelay makerPollUs >> settle (attempts - 1) (Just info)
                                         | filledOf (Just info) > 0 -> resultFrom (Just info) "Maker order partially filled; cancel unconfirmed."
                                         | otherwise -> noOrderUnconfirmed "cancel unconfirmed"
                                     Right Nothing ->
                                         -- The venue does not know the order: it never rested.
-                                        if filledOf mSeen > 0 then resultFrom mSeen "Maker order partially filled." else fallback "not accepted"
+                                        if filledOf mSeen > 0 then resultFrom mSeen "Maker order partially filled." else restFallback "not accepted"
                                     Left _
                                         | attempts > 1 -> threadDelay makerPollUs >> settle (attempts - 1) mSeen
                                         | filledOf mSeen > 0 -> resultFrom mSeen "Maker order partially filled; final state unconfirmed."
@@ -30783,11 +30847,13 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                                 | terminalUnfilled s ->
                                                     if filledOf mInfo > 0
                                                         then resultFrom mInfo "Maker order partially filled before terminal status."
-                                                        else fallback ("ended " ++ s ++ " unfilled")
-                                            _ ->
-                                                if floor ((nowT - start) * 1000000) >= (postOnlyRestUs :: Int)
-                                                    then settle makerSettleAttempts mInfo
-                                                    else threadDelay makerPollUs >> poll
+                                                        else restFallback ("ended " ++ s ++ " unfilled")
+                                            _
+                                                -- A partial fill ends the rest: the remainder is canceled and the
+                                                -- filled quantity returns to get its protection orders.
+                                                | filledOf mInfo > 0 -> settle makerSettleAttempts mInfo
+                                                | floor ((nowT - start) * 1000000) >= (postOnlyRestUs :: Int) -> settle makerSettleAttempts mInfo
+                                                | otherwise -> threadDelay makerPollUs >> poll
                                 poll
                         r <-
                             case placed of
