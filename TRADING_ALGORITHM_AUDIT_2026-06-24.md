@@ -396,3 +396,111 @@ to 2026-12-14 still report "0 / 500 combos with `walkForwardSummary`, median
 host that runs the review (500 combos, statistics unchanged since 2026-06-14, a
 Binance key the venue rejects), not the Hetzner leaderboard above. Production
 selection should be read from the inspection artifacts.
+
+## 10. Production evidence (2026-12-19)
+
+Source: two **Inspect Hetzner operations** runs of 2026-12-19 (workflow runs
+50464451984 and 50465787931, reports captured 08:20–08:23 and 08:34–08:35
+UTC), both servers on `b040374`. They are the first runs with the
+`optimizerSelection` section added in §9, and the first since the backtest
+engine applies the directionality gate (#426, on the research server since
+2026-12-18 20:22 UTC). Figures are from the second run; the optimizer figures
+are identical in the first.
+
+**Selection (research server).**
+
+| Observation | Value |
+| --- | --- |
+| Gate settings in the container | floor 0.3, dispersion ceiling 1.5, haircut 1.0 |
+| Stored trial counts | 22 scopes, median 114, largest 210: a haircut of 3.08 to 3.27 standard errors |
+| Optimizer runs in the newest three journal files (2026-12-18 20:11 to 2026-12-19 08:16 UTC) | 41 merged (21 primary, 20 discovery-recovery), none failed |
+| Trials in those runs | 204, **none eligible** |
+| First gate each trial failed | activity floor 139, exposure floor 38, walk-forward Sharpe mean after the haircut 17, timeout 9, other 1 |
+| Runs journalled as `optimizer.auto.admitted` | 35 of 41, 105 UUIDs |
+| Board combos created in the last 1 / 7 / 30 days | 0 / 240 / 2,377 |
+| Newest combo on the board | created 2026-12-17 13:03:02 UTC |
+| Walk-forward folds requested by the combos of the last 7 days | 2 for every one (30 days: median 2, largest 7) |
+| Leaderboard | 3,819 combos: 34 deployable, 3,121 candidate, 664 raw |
+
+- **§9's questions.** The haircut reached the container. In this window the
+  activity and exposure floors reject 177 of 204 trials before the
+  walk-forward gates are reached, and the 17 trials that reach them all fail
+  the Sharpe mean after the haircut. The combos created in the last seven days
+  sit a median of 4.1 fold standard deviations above the floor (5.8 standard
+  errors at two folds).
+- **This corrects §9**, which read `optimizer.auto.admitted` as "the attempt
+  admitted a combo" and concluded from 87 % of attempts that the gates had not
+  starved admission. The event is journalled when the board holds a UUID after
+  the merge that it did not hold before (`optimizerAdmissionStats`), and the
+  merge also reads the board's remote copy. Here it fired in 35 of 41 runs,
+  three UUIDs a run on average, while no trial was eligible and the newest
+  combo on the board did not change. The 87 % was not an admission rate.
+- **The board stopped growing on 2026-12-17, before the directionality gate.**
+  Its newest combo was created at 13:03 UTC that day: 43 hours before this
+  run, and 31 hours before #426 reached the research server. The four newest
+  combos are ETH `ta_regime_switch` rows created within eight minutes of each
+  other, all marked `intrabar-take-profit-first`. #423, merged 2 h 25 min
+  later, makes every trial stop-first, so the optimizer no longer produces
+  such rows. That is consistent with the board's growth having been
+  take-profit-first rows, which adoption refuses, but this run cannot show it:
+  it read the newest three journal files, and every deploy starts a new one,
+  so it saw nothing before 2026-12-18 19:47 UTC. The rejection mix in the
+  table is from after the gate only.
+- **The walk-forward evidence of the recent combos rests on two folds.** All
+  240 combos created in the last seven days requested two folds; the
+  optimizer's default is seven. The research role runs with
+  `TRADER_OPTIMIZER_HYPERBAND=true` and a seed budget of 0.35
+  (`deploy/hetzner/trader.research.env.managed`). `scaleTrialBudget` scales a
+  low-budget seed's fold count with the budget (⌊7 × 0.35⌋ = 2), and
+  `promoteTrialBudget` restores bars, epochs and hidden size for the survivors
+  but not the folds. With two folds the standard error in the haircut comes
+  from a single difference. If fold Sharpes are independent and normal, the
+  margin in standard errors then follows a t distribution with one degree of
+  freedom, not the normal that √(2 ln N) assumes: a trial whose true mean
+  equals the floor clears a 3.08-standard-error haircut 10 % of the time,
+  against 0.1 % under the normal and 1.1 % at seven folds. §9 called the
+  haircut "a demanding bar"; at two folds it is not. Not changed here.
+
+**Signals (trading server).**
+
+| 30-day replay against live | 2026-12-17, `608af5d` | 2026-12-19, `b040374` |
+| --- | --- | --- |
+| Bars compared / agreeing | 868 / 830 | 868 / 848 |
+| Entries taken by the replay / by the live bots | 14 / 1 | 12 / 1 |
+| BCH `ta_best`: replay entries / bars in position / agreeing bars of 118 | 10 / 33 / 85 | 5 / 15 / 103 |
+
+- #426 is the only change to the backtest between the two builds (the window
+  also moved two days). BCH, the pin §9 traced to the weak-band rule, loses
+  half of its replay-only entries, and the replay now disagrees with the live
+  bots on 20 bars instead of 38.
+- Three of the ten pinned bots run (BCH, DOT, NEAR; flat, `HOLD (TA_NEUTRAL)`).
+  The other seven have not run since #422 refused their take-profit-first
+  combos on 2026-12-17. Strict deployable candidates remain for three
+  symbols: ARB 6, DOT 1, UNI 24 (2026-12-17: 39 across five).
+
+**Readiness check.** The first run failed its `ready` check on the trading
+role: `/ready` answered 503 and `/health` reported `botRecoveryReady: false`
+with `draining: false`. The second run, fifteen minutes later, passed with the
+same three bots, not restarted in between. The live auto-start loop revokes
+readiness at the start of every cycle while it re-reads the venue's positions,
+and a failed read leaves it revoked until the next cycle, so one sample can
+land in that window. The run does not show which of the two it was.
+
+**Change in this follow-up.** The inspection now sums the optimizer's runs for
+each of the newest twelve server processes (`runs.byProcess`), with the board
+combos created while each ran and how many of them are take-profit-first;
+counts the merged runs that had an eligible trial and those after which the
+board's newest combo was newer; polls `/ready` for up to two scan cycles
+before reporting it; and echoes the hyperband settings. The next run can then
+say what the optimizer's trials failed on before and after #423 and #426.
+
+**Open.**
+
+- Whether stop-first trials can be admitted at the current floors. Nothing has
+  been added to the board since before #423. If the next run confirms that
+  the optimizer kept running through that period, the candidates are the
+  gates in the order they rejected trials above: the activity and exposure
+  floors, then the Sharpe mean after the haircut.
+- Whether to restore the configured fold count when a trial is promoted to
+  the full budget, so that the walk-forward gates and the haircut read more
+  than two folds.

@@ -69,7 +69,9 @@ jobs:
           const report=require('./evidence.json'), role=process.argv[2];
           const config=report.configuration;
           const checks={
-            ready:report.health?.ready===true && report.ready?.ready===true,
+            // The inspection polls /ready until it holds. /health reads the same flag once,
+            // so it can land in the window where a position scan is in flight.
+            ready:!report.health?.error && report.ready?.ready===true,
             role:report.role===role,
             leaderboard:!report.leaderboard?.error,
             journal:!report.journal?.error,
