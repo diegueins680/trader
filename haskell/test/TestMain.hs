@@ -218,6 +218,7 @@ import Trader.Optimizer.Optimize (
     priorAgeDecayMultiplierWithMissingMultiplier,
     priorTrialEdgeScore,
     priorTrialEdgeScoreWithConfig,
+    priorTrialsForIntrabarRule,
     priorTrialsFromValue,
     qualityPresetBudget,
     qualityPresetCeiling,
@@ -895,6 +896,7 @@ main = do
     testOptimizerTechniqueSummaryTruthfulRegression
     testOptimizerPriorEdgeScoreRegression
     testOptimizerPriorParserCarriesFreshEvidenceRegression
+    testOptimizerPriorsSkipTakeProfitFirstRowsRegression
     testOptimizerPriorAgeDecayMissingTimestampRegression
     testOptimizerPriorAgeAdjustedScoreRegression
     testOptimizerOverfitAuditReportsSelectionRisk
@@ -12267,6 +12269,48 @@ testOptimizerPriorParserCarriesFreshEvidenceRegression = do
             assert "prior parser treats refresh stamps as usable age evidence" (ptCreatedAtMs trial == Just refreshedAt)
             assert "prior parser keeps metrics for edge scoring" (priorTrialEdgeScore (ptMetrics trial) > 0)
         _ -> assert "prior parser reads compact top-combo payloads as trials" False
+
+-- With take-profit-first sampling off every trial runs stop-first, so board rows
+-- scored with the take-profit filling first must not guide the search.
+testOptimizerPriorsSkipTakeProfitFirstRowsRegression :: IO ()
+testOptimizerPriorsSkipTakeProfitFirstRowsRegression = do
+    let row method extra =
+            Aeson.object
+                [ "params"
+                    Aeson..= Aeson.object
+                        ( [ "binanceSymbol" Aeson..= ("ETHUSDT" :: String)
+                          , "interval" Aeson..= ("6h" :: String)
+                          , "method" Aeson..= (method :: String)
+                          ]
+                            ++ extra
+                        )
+                ]
+        filled method fill = row method ["intrabarFill" Aeson..= (fill :: String)]
+        trials =
+            priorTrialsFromValue
+                ( Aeson.object
+                    [ "combos"
+                        Aeson..= [ filled "stop" "stop-first"
+                                 , filled "tp" "take-profit-first"
+                                 , row "legacy" []
+                                 , filled "tp-upper" "TAKE_PROFIT_FIRST"
+                                 , filled "tp-underscore" "take_profit_first"
+                                 , filled "tp-compact" "takeprofitfirst"
+                                 , filled "tp-short" " tp-first "
+                                 ]
+                    ]
+                )
+        methods = map ptMethod
+    assert "prior fixture parses every row" (length trials == 7)
+    assert
+        "with take-profit-first sampling off, priors keep only stop-first rows and rows without an intrabar rule"
+        (methods (priorTrialsForIntrabarRule 0 trials) == [Just "stop", Just "legacy"])
+    assert
+        "a negative take-profit-first probability counts as off for priors"
+        (methods (priorTrialsForIntrabarRule (-1) trials) == [Just "stop", Just "legacy"])
+    assert
+        "with take-profit-first sampling on, priors keep every row"
+        (methods (priorTrialsForIntrabarRule 0.3 trials) == methods trials)
 
 testOptimizerPriorAgeDecayMissingTimestampRegression :: IO ()
 testOptimizerPriorAgeDecayMissingTimestampRegression = do

@@ -41,39 +41,68 @@ grep -q '"finalEquity": 123.45' "$merge_out"
 grep -q '"platform": "binance"' "$merge_out"
 grep -q '"symbol": "BTCUSDT"' "$merge_out"
 
+optimize_args=(
+  --data "$repo_root/data/sample_prices.csv"
+  --price-column close
+  --binary "$trader_bin"
+  --trials 1
+  --seed-trials 0
+  --seed 7
+  --bars-min 220
+  --bars-max 220
+  --epochs-min 1
+  --epochs-max 1
+  --hidden-size-min 4
+  --hidden-size-max 4
+  --timeout-sec 30
+  --no-sweep-threshold
+  --min-round-trips 0
+  --min-exposure 0
+  --min-sharpe 0
+  --min-calmar 0
+  --min-wf-sharpe-mean 0
+  --max-wf-sharpe-std 999999
+  --min-annualized-return -999999
+  --min-win-rate 0
+  --min-profit-factor 0
+)
+
 optimize_out="$tmpdir/optimizer-smoke.jsonl"
 optimize_log="$tmpdir/optimizer-smoke.log"
-if ! "$optimize_bin" \
-  --data "$repo_root/data/sample_prices.csv" \
-  --price-column close \
-  --binary "$trader_bin" \
-  --output "$optimize_out" \
-  --trials 1 \
-  --seed-trials 0 \
-  --seed 7 \
-  --bars-min 220 \
-  --bars-max 220 \
-  --epochs-min 1 \
-  --epochs-max 1 \
-  --hidden-size-min 4 \
-  --hidden-size-max 4 \
-  --timeout-sec 30 \
-  --no-sweep-threshold \
-  --min-round-trips 0 \
-  --min-exposure 0 \
-  --min-sharpe 0 \
-  --min-calmar 0 \
-  --min-wf-sharpe-mean 0 \
-  --max-wf-sharpe-std 999999 \
-  --min-annualized-return -999999 \
-  --min-win-rate 0 \
-  --min-profit-factor 0 >"$optimize_log" 2>&1; then
+if ! "$optimize_bin" "${optimize_args[@]}" --output "$optimize_out" >"$optimize_log" 2>&1; then
   cat "$optimize_log"
   exit 1
 fi
 
 grep -q '"ok":true' "$optimize_out"
 grep -q '"source":"csv"' "$optimize_out"
+
+# With take-profit-first sampling off (the default) every trial runs stop-first,
+# so a board row scored with the take-profit filling first must not be a prior.
+prior_json="$tmpdir/prior-top-combos.json"
+cat >"$prior_json" <<'EOF'
+{"combos":[
+{"finalEquity":1.2,"params":{"platform":"binance","symbol":"BTCUSDT","interval":"1h","method":"11","intrabarFill":"stop-first"},"metrics":{"roundTrips":20,"tradeCount":40}},
+{"finalEquity":1.3,"params":{"platform":"binance","symbol":"BTCUSDT","interval":"1h","method":"10","intrabarFill":"take-profit-first"},"metrics":{"roundTrips":20,"tradeCount":40}}
+]}
+EOF
+prior_out="$tmpdir/optimizer-prior-smoke.jsonl"
+prior_log="$tmpdir/optimizer-prior-smoke.log"
+if ! "$optimize_bin" "${optimize_args[@]}" \
+  --output "$prior_out" \
+  --prior-json "$prior_json" \
+  --prior-sample-prob 0.000001 \
+  --prior-top-fraction 1 \
+  --prior-seed-count 0 >"$prior_log" 2>&1; then
+  cat "$prior_log"
+  exit 1
+fi
+
+if ! grep -q 'Empirical optimizer priors: using 1/2 rows .* methods=11:1 ' "$prior_log"; then
+  echo "A take-profit-first board row was used as an optimizer prior:" >&2
+  grep 'Empirical optimizer priors' "$prior_log" >&2 || cat "$prior_log" >&2
+  exit 1
+fi
 
 if [[ -n "${TRADER_TEST_DB_URL:-}" ]]; then
   command -v node >/dev/null || { echo "Node is required for database fingerprint integration." >&2; exit 1; }
