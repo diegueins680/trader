@@ -42,6 +42,7 @@ module Trader.Optimizer.Optimize (
     priorTrialEdgeScore,
     priorTrialEdgeScoreWithConfig,
     priorTrialsFromValue,
+    priorTrialsForIntrabarRule,
     priorAgeDecayMultiplier,
     priorAgeDecayMultiplierWithMissingMultiplier,
     applyOptimizerCorrelationGuidance,
@@ -1952,7 +1953,7 @@ selectOptimizerPriorTrials args nowMs symbol intervals rawTrials =
     let eligible =
             filter
                 (priorTrialMeetsEvidence args symbol intervals)
-                rawTrials
+                (priorTrialsForIntrabarRule (oaPIntrabarTakeProfitFirst args) rawTrials)
         sorted = sortOn (Data.Ord.Down . priorTrialRankScore args nowMs) eligible
         fraction = clamp (oaPriorTopFraction args) 0 1
         total = length sorted
@@ -1964,6 +1965,27 @@ selectOptimizerPriorTrials args nowMs symbol intervals rawTrials =
                     let byFraction = ceiling (fromIntegral total * fraction :: Double)
                      in max (max 0 (oaPriorMinSamples args)) byFraction
      in selectDiversePriorTrials diversityCap (min total requested) sorted
+
+{- | The board rows a run may learn from, given its take-profit-first
+probability. At 0 every trial runs stop-first ('trialIntrabarFill'), but a row
+scored with the take-profit filling first is ranked on fills no trial of the run
+simulates. Kept, it would steer the empirical priors, the prior seeds and the
+surrogate toward parameters that only look good under that assumption, so it is
+dropped. A row without an intrabar rule counts as stop-first, as it does for
+adoption. A positive probability keeps every row.
+-}
+priorTrialsForIntrabarRule :: Double -> [PriorTrial] -> [PriorTrial]
+priorTrialsForIntrabarRule pTakeProfitFirst trials
+    | pTakeProfitFirst <= 0 = filter priorTrialIntrabarFillConservative trials
+    | otherwise = trials
+
+priorTrialIntrabarFillConservative :: PriorTrial -> Bool
+priorTrialIntrabarFillConservative trial =
+    case normalize <$> stringField ["intrabarFill"] (ptParams trial) of
+        Just fill -> fill `notElem` ["take-profit-first", "takeprofitfirst", "tp-first"]
+        Nothing -> True
+  where
+    normalize = map (\c -> if c == '_' then '-' else toLower c)
 
 selectDiversePriorTrials :: Int -> Int -> [PriorTrial] -> [PriorTrial]
 selectDiversePriorTrials diversityCap requested trials

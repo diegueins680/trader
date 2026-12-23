@@ -504,3 +504,92 @@ say what the optimizer's trials failed on before and after #423 and #426.
 - Whether to restore the configured fold count when a trial is promoted to
   the full budget, so that the walk-forward gates and the haircut read more
   than two folds.
+
+## 11. Production evidence by server process (2026-12-20)
+
+Source: the **Inspect Hetzner operations** run of 2026-12-20 (workflow run
+50668112688, reports captured 19:13–19:14 UTC), both servers on `3fe30d7`
+(#427). It is the first run with `runs.byProcess`, which sums the optimizer's
+runs for each of the newest twelve research server processes. Every deploy
+starts a process, so the sums separate the builds. The newest process started
+at 19:08 UTC for #427 and has no runs yet.
+
+| Process start (UTC) | Started by | Hours | Runs | Runs with an eligible trial | Trials | Eligible | Board combos created (take-profit-first) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 12-14 03:26 | #415 | 0.7 | 2 | 0 | 10 | 0 | 0 |
+| 12-14 04:05 | #416 | 13.8 | 48 | 9 | 238 | 24 | 24 (23) |
+| 12-14 17:53 | #417 | 18.5 | 60 | 4 | 300 | 15 | 15 (15) |
+| 12-15 12:23 | #418 | 16.1 | 58 | 11 | 288 | 29 | 29 (26) |
+| 12-16 04:27 | #420 | 10.7 | 43 | 4 | 214 | 10 | 10 (10) |
+| 12-16 15:09 | #421 | 22.4 | 80 | 11 | 398 | 39 | 39 (38) |
+| 12-17 13:34 | #422 | 2.4 | 9 | 0 | 44 | 0 | 0 |
+| 12-17 15:58 | #423 | 27.8 | 97 | 0 | 484 | 0 | 0 |
+| 12-18 19:47 | #425 | 0.6 | 1 | 0 | 4 | 0 | 0 |
+| 12-18 20:22 | #426 | 11.0 | 36 | 0 | 180 | 0 | 0 |
+| 12-19 07:22 | #424 | 35.8 | 122 | 1 | 614 | 1 | 1 (0) |
+
+Every eligible trial reached the board: in each process the board combos
+created while it ran equal its eligible trials.
+
+| Period | Hours | Runs | Trials | Eligible | Of which stop-first |
+| --- | --- | --- | --- | --- | --- |
+| Before #423 (#415 to #421) | 82 | 291 | 1,448 | 117 | 5 |
+| #422, which changes only live adoption | 2 | 9 | 44 | 0 | 0 |
+| #423 to the directionality gate (#423, #425) | 28 | 98 | 488 | 0 | 0 |
+| With the gate (#426, #424) | 47 | 158 | 794 | 1 | 1 |
+
+- **The yield fell with #423, not with the gate.** Before #423, 39 of 291
+  runs had an eligible trial. At that rate the 98 runs between #423 and the
+  gate would all lack one with a probability below one in a million. The nine
+  runs of #422's process have none either, a 27 % chance at the same rate.
+- **What fell away was take-profit-first rows.** 112 of the 117 eligible
+  trials before #423 were take-profit-first, which adoption and pinning
+  refuse. §10 inferred this from the board's four newest combos; the sums by
+  process show it for every build since 2026-12-14. Counting only stop-first
+  trials, the optimizer found 5 eligible in 291 runs before #423 and 1 in 256
+  after it. With six events in all the difference is not significant (a
+  binomial test conditional on the total gives 0.14), so neither #423 nor the
+  gate can be shown to have changed the stop-first yield. It was about one
+  eligible trial every 58 runs at best.
+- **Where the trials go.** First gate failed, before #423 and after it:
+  activity floor 48 % and 63 % of trials, exposure floor 19 % and 18 %,
+  walk-forward Sharpe mean after the haircut 16 % and 14 %, walk-forward
+  dispersion 2 % and none, timeout 4 % in both; eligible 8 % and 0.1 %. The
+  rise of the activity share with #423 is not explained.
+- **The one eligible trial since #423** is UNIUSDT 6h `ta_best` (`d9c213f8`),
+  stop-first, created 2026-12-19 08:30 UTC and tiered deployable. Its
+  backtest ends at equity 1.04 after 4,936 six-hour bars, about 3.4 years.
+- **The prior pool is take-profit-first.** 2,257 of the 2,313 board combos
+  created in the last 30 days carry `intrabar-take-profit-first`. The
+  background optimizer reads its priors from the board
+  (`optimizerPriorArgsFromEnv` defaults `--prior-json` to the top-combos
+  file), ranks them on their stored scores, and did not look at their
+  intrabar rule. With the research settings
+  (`TRADER_OPTIMIZER_PRIOR_SAMPLE_PROB=0.35`, surrogate guidance at 0.25, no
+  prior seeds) about half of the freshly sampled trials (0.35 + 0.65 × 0.25)
+  start from those rows, and since #423 they run stop-first from parameters
+  chosen under take-profit-first fills. Whether this holds the stop-first
+  yield down is not measured.
+- **Trading server.** Unchanged: three bots (BCH, DOT, NEAR) run flat, and
+  the 30-day replay agrees with them on 852 of 862 bars. `/ready` reported
+  ready at the first sample on both roles, so §10's polling was not needed.
+
+**Change in this follow-up.** With `--p-intrabar-take-profit-first` at 0 (the
+research setting), `selectOptimizerPriorTrials` drops prior rows whose
+`params.intrabarFill` is take-profit-first (`priorTrialsForIntrabarRule`).
+That covers the empirical priors, the prior seeds and the surrogate. A row
+without the field counts as stop-first, as it does for adoption; a positive
+probability keeps every row.
+
+**How to read the next runs.** The research server runs about 580 optimizer
+runs a week. At the stop-first rate seen since #423 (1 in 256) a week would
+give about two eligible trials; at the stop-first rate before #423 (5 in 291),
+about ten. Six or more in the first week after this deploy would have a 3 %
+chance at the first rate, so `runs.byProcess` can tell the two apart in about
+a week, not in a day.
+
+**Open.**
+
+- Why the share of trials failing the activity floor rose from 48 % to 63 %
+  with #423.
+- §10's two-fold walk-forward evidence is unchanged.
