@@ -503,6 +503,7 @@ data Args = Args
     , argExecutionMakerTimeoutSec :: Double
     , argExecutionMakerPollMs :: Int
     , argExecutionMakerFallbackMarket :: Bool
+    , argExecutionMakerExits :: Bool
     , argTuneStressVolMult :: Double
     , argTuneStressShock :: Double
     , argTuneStressWeight :: Double
@@ -1523,6 +1524,11 @@ opts = do
             "no-execution-maker-fallback-market"
             "Fallback to immediate market execution after maker-first timeout (default on)."
             "Do not fallback to market execution after maker-first timeout."
+    argExecutionMakerExits <-
+        switch
+            ( long "execution-maker-exits"
+                <> help "Live futures bots: close on a signal, take-profit or max-hold exit with a reduce-only post-only order at the touch first, resting up to --execution-maker-timeout-sec (at most a quarter bar) with protection orders still armed; the rest closes at market. Stop, trailing-stop and risk-halt exits always close at market (default off)."
+            )
     argPeriodsPerYear <- optional (option auto (long "periods-per-year" <> help "For annualized metrics (e.g., 365 for 1d, 8760 for 1h)"))
     argJson <- switch (long "json" <> help "Output JSON to stdout (CLI mode only)")
     argTradeLog <- optional (strOption (long "trade-log" <> metavar "FILE" <> help "Append closed-trade NDJSON records to FILE"))
