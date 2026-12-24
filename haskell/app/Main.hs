@@ -16979,21 +16979,22 @@ botApplyKline acquireEntryLock restOutsideEntryLock publishReconciled mOps metri
                             )
                     else do
                         let closeOnlySwitch = desiredPosWanted == 0 && prevPos /= 0
+                            -- A signal, take-profit or max-hold close (long-short or long-flat) may rest at
+                            -- the touch with the fleet lock released; stops and risk halts close at market under it.
+                            restingClose = closeOnlySwitch && argExecutionMakerExits args && exitMayRestAtMaker mExitReason
                         o <-
-                            if argPositioning args == LongShort && closeOnlySwitch
-                                then
-                                    -- A signal, take-profit or max-hold close may rest at the touch with the
-                                    -- fleet lock released; stops and risk halts close at market under it.
-                                    if argExecutionMakerExits args && exitMayRestAtMaker mExitReason
-                                        then restOutsideEntryLock 0 (placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestExit)
-                                        else placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
+                            if restingClose
+                                then restOutsideEntryLock 0 (placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestExit)
                                 else
-                                    -- Only an entry from flat may rest outside the fleet lock: during a
-                                    -- reversal this bot's published state still shows the closed position,
-                                    -- which the other bots would net against the reservation.
-                                    if prevPos == 0
-                                        then restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize) (placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestReleased)
-                                        else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
+                                    if argPositioning args == LongShort && closeOnlySwitch
+                                        then placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
+                                        else
+                                            -- Only an entry from flat may rest outside the fleet lock: during a
+                                            -- reversal this bot's published state still shows the closed position,
+                                            -- which the other bots would net against the reservation.
+                                            if prevPos == 0
+                                                then restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize) (placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestReleased)
+                                                else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
                         let opSide =
                                 if desiredPosWanted > prevPos
                                     then "BUY"
@@ -31511,9 +31512,30 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                     cancelBotAlgoOrdersWhenFlat side
                                     pure (restedExitWithoutRemainder rested)
                                 else do
-                                    out <- closeOrder sideLabel side stillOpen
+                                    out <- closeRemainder sideLabel side stillOpen
                                     pure (combineRestedExit rested out)
                         | otherwise = cancelProtectionOrders >> closeOrder sideLabel side qty
+
+                    -- A partial maker fill can leave less than the venue's minimum notional.
+                    -- Reduce-only orders are exempt from that minimum (Binance -4164: "unless
+                    -- you choose reduce only"), so such a remainder is sent at its step-rounded
+                    -- quantity instead of being refused as dust.
+                    closeRemainder :: String -> OrderSide -> Double -> IO ApiOrderResult
+                    closeRemainder sideLabel side qtyRaw =
+                        case normalizeFuturesQty qtyRaw of
+                            Left err
+                                | "Notional below minNotional" `isPrefixOf` err
+                                , Just q <- belowNotionalRemainder qtyRaw -> do
+                                    out <- sendMarketOrderWithClientOrderId clientOrderId sideLabel side (Just q) Nothing (Just True)
+                                    when (aorSent out) (cancelBotAlgoOrdersWhenFlat side)
+                                    pure out
+                            _ -> closeOrder sideLabel side qtyRaw
+
+                    belowNotionalRemainder :: Double -> Maybe Double
+                    belowNotionalRemainder qtyRaw =
+                        let stepped = maybe qtyRaw (`quantizeDown` qtyRaw) (mSf >>= effectiveStep)
+                            minQ = fromMaybe 0 (mSf >>= effectiveMinQty)
+                         in if stepped > 0 && stepped >= minQ then Just stepped else Nothing
 
                     reversalCloseClientOrderId :: Maybe String
                     reversalCloseClientOrderId =
