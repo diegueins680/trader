@@ -2445,7 +2445,7 @@
       "title": "Live order intent and fill reconciliation",
       "features": ["desired position", "order direction", "fill evidence", "applied fraction", "position reconciliation", "reduce-only reconciliation", "closed-trade snapshot recovery", "versioned live trade-log risk snapshot"],
       "criticality": "safety",
-      "implementation": ["haskell/app/Trader/OrderExecution.hs", "haskell/app/Trader/LiveOrderIntent.hs", "haskell/app/Trader/BotSnapshotRecovery.hs", "haskell/app/Trader/TradeLogRiskState.hs"],
+      "implementation": ["haskell/app/Trader/OrderExecution.hs", "haskell/app/Trader/LiveOrderIntent.hs", "haskell/app/Trader/BotSnapshotRecovery.hs", "haskell/app/Trader/TradeLogRiskState.hs", "haskell/app/Trader/MakerExit.hs"],
       "uses": ["G-FINITE", "G-FAIL-CLOSED", "G-REDUCE-ONLY", "G-ACCOUNT"],
       "dependsOn": ["H-TYPES"],
       "requires": [{ "id": "H-EXECUTION-R1", "statement": "A fill transition requires sent/live/status evidence plus a positive finite executed or defensible fallback quantity in one declared unit." }],
