@@ -140,6 +140,7 @@ import Trader.LiveOrderIntent (
     liveRiskHaltAction,
     orderDirectionForTransition,
  )
+import Trader.MakerExit (exitMayRestAtMaker, restedExitConfirmedFlatNote, restedExitFallbackNote, restedExitFlatMessage, restedExitSkipReason)
 import Trader.MarketContext (alignKlineClosesToOpenTimes, fitLinearRange)
 import Trader.MarketDataIntegrity (
     MarketSeriesBar (..),
@@ -613,6 +614,7 @@ import Trader.VolConfGate (
 main :: IO ()
 main = do
     testOpsMigrations
+    testMakerExitPolicy
     testTopCombosSyncSkipAndEtag
     testTopCombosBuildGateObservation
     testTopCombosBuildGateLogAtomicity
@@ -13568,6 +13570,34 @@ testMarketContextAlignsPeerKlinesByOpenTime = do
     assert
         "market context fails closed when a peer candle is missing from the target grid"
         (isNothing (alignKlineClosesToOpenTimes openTimes (filter ((/= 2000) . kOpenTime) klines)))
+
+testMakerExitPolicy :: IO ()
+testMakerExitPolicy = do
+    -- Only exits that are not urgent may rest at the touch first.
+    forM_ ["SIGNAL", "TAKE_PROFIT", "MAX_HOLD", "MAX_PNL_TIMING", "signal"] $ \reason ->
+        assert ("maker exit may rest for " ++ reason) (exitMayRestAtMaker (Just reason))
+    forM_ ["STOP_LOSS", "TRAILING_STOP", "MAX_DRAWDOWN", "MAX_DAILY_LOSS", "MAX_WEEKLY_LOSS", "LIQUIDATION", "EOD", "STALE_COMBO", "MAX_ORDER_ERRORS", ""] $ \reason ->
+        assert ("maker exit never rests for " ++ show reason) (not (exitMayRestAtMaker (Just reason)))
+    assert "maker exit never rests without a reason" (not (exitMayRestAtMaker Nothing))
+    assert "unfilled rest reason is read from the post-only no-order message" (restedExitSkipReason "No order: maker entry timed out unfilled (market fallback disabled)." == "timed out unfilled")
+    assert "unconfirmed rest reason is read from the post-only no-order message" (restedExitSkipReason "No order: maker entry cancel unconfirmed; no market fallback while the post-only order's state is unconfirmed." == "cancel unconfirmed")
+    assert "other messages pass through" (restedExitSkipReason "No order: invalid maker price." == "No order: invalid maker price.")
+    -- The note keeps the order's executionPath reported as market-fallback.
+    let note = restedExitFallbackNote "No order: maker entry would cross the book (market fallback disabled)."
+    assert "fallback note names the rest's reason" (note == " (maker exit would cross the book; market fallback)")
+    assert "fallback note matches the market-fallback execution path" ("(maker " `isInfixOf` note && "; market fallback)" `isInfixOf` note)
+    assert "a filled rest keeps its maker message" (restedExitFlatMessage True True "Maker order filled." == "Maker order filled.")
+    let partialThenFlat = restedExitFlatMessage True False "Maker order partially filled; remainder canceled."
+    assert "a partial rest whose remainder closed keeps its maker-partial message" ("Maker order partially filled" `isPrefixOf` partialThenFlat)
+    assert "a partial rest whose remainder closed reads as already flat" ("already flat" `isInfixOf` partialThenFlat)
+    assert "a remainder close that left the position flat reads as already flat" ("already flat" `isInfixOf` restedExitConfirmedFlatNote)
+    let closedDuringRest = restedExitFlatMessage False False "No order: maker entry timed out unfilled (market fallback disabled)."
+    assert "a position closed during the rest names the rest's reason" ("(timed out unfilled)" `isInfixOf` closedDuringRest)
+    -- The candle path books an "already flat" answer as a completed close, not an order error.
+    assert "a position closed during the rest reads as already flat" ("already flat" `isInfixOf` closedDuringRest)
+    -- The flag is off unless asked for.
+    assert "maker exits default off" (either (const False) (not . argExecutionMakerExits) (parseCliArgs []))
+    assert "--execution-maker-exits turns maker exits on" (either (const False) argExecutionMakerExits (parseCliArgs ["--execution-maker-exits"]))
 
 testOrderIntentUsesCloseDirectionForExistingPositions :: IO ()
 testOrderIntentUsesCloseDirectionForExistingPositions = do
