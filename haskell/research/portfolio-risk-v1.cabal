@@ -1,0 +1,27 @@
+cabal-version:      2.4
+name:               portfolio-risk-v1
+version:            0.1.0.0
+build-type:         Simple
+synopsis:           Isolated portfolio-risk research executable and tests
+
+-- Local research project: compile the existing selector from ../app, never
+-- add the risk kernel or research entry point to trader.cabal.
+executable portfolio-risk-v1
+  hs-source-dirs:     ., ../app
+  main-is:            PortfolioRiskResearchMain.hs
+  other-modules:      Trader.PortfolioRisk, Trader.PortfolioSelection
+  default-language:   Haskell2010
+  build-depends:      base >=4.14 && <4.20, aeson >=1.5, bytestring,
+                      containers, text, vector >=0.12
+  ghc-options:        -O0
+
+test-suite portfolio-risk-v1-tests
+  type:               exitcode-stdio-1.0
+  hs-source-dirs:     ., ../app, ../test
+  main-is:            PortfolioRiskMain.hs
+  other-modules:      Trader.PortfolioRisk, Trader.PortfolioSelection,
+                      PortfolioRiskFixture
+  default-language:   Haskell2010
+  build-depends:      base >=4.14 && <4.20, aeson >=1.5, containers,
+                      text, vector >=0.12
+  ghc-options:        -O0

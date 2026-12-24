@@ -1,0 +1,131 @@
+{
+  "source": "Binance connector USD-M daily klines; close prices, UTC",
+  "symbols": [
+    "AAVEUSDT",
+    "ARBUSDT",
+    "BCHUSDT",
+    "DOGEUSDT",
+    "ETHUSDT",
+    "LINKUSDT",
+    "NEARUSDT",
+    "SOLUSDT",
+    "UNIUSDT"
+  ],
+  "sourceBarsPerSymbol": 152,
+  "returnRows": 151,
+  "decisions": 91,
+  "firstOutcomeEnd": "2026-09-01T00:00:00.000Z",
+  "lastOutcomeEnd": "2026-11-30T00:00:00.000Z",
+  "last60MeanPairCorrelation": 0.7588846822941847,
+  "last60MinPairCorrelation": 0.6077445613933489,
+  "last60MaxPairCorrelation": 0.9368055076611284,
+  "scaleMin": 0.385,
+  "scaleMax": 0.726,
+  "metrics": {
+    "cash": {
+      "0": {
+        "terminalReturn": 0,
+        "dailyVolatility": 0,
+        "worstDailyLoss": 0,
+        "maxDrawdown": 0,
+        "meanGross": 0,
+        "turnover": 0
+      },
+      "10": {
+        "terminalReturn": 0,
+        "dailyVolatility": 0,
+        "worstDailyLoss": 0,
+        "maxDrawdown": 0,
+        "meanGross": 0,
+        "turnover": 0
+      },
+      "25": {
+        "terminalReturn": 0,
+        "dailyVolatility": 0,
+        "worstDailyLoss": 0,
+        "maxDrawdown": 0,
+        "meanGross": 0,
+        "turnover": 0
+      }
+    },
+    "unscaled": {
+      "0": {
+        "terminalReturn": -0.07188306199229688,
+        "dailyVolatility": 0.037458914403816074,
+        "worstDailyLoss": 0.1082133998,
+        "maxDrawdown": 0.43197036564949876,
+        "meanGross": 0.9998999999999979,
+        "turnover": 2.807576680854366
+      },
+      "10": {
+        "terminalReturn": -0.07448565296174559,
+        "dailyVolatility": 0.0374393320358126,
+        "worstDailyLoss": 0.10822563663684004,
+        "maxDrawdown": 0.4324816672438646,
+        "meanGross": 0.9998999999999979,
+        "turnover": 2.807576680854366
+      },
+      "25": {
+        "terminalReturn": -0.07837767966772269,
+        "dailyVolatility": 0.03741053322189818,
+        "worstDailyLoss": 0.1082439918921001,
+        "maxDrawdown": 0.43324777634314116,
+        "meanGross": 0.9998999999999979,
+        "turnover": 2.807576680854366
+      }
+    },
+    "diagonal": {
+      "0": {
+        "terminalReturn": 0.09294651892607897,
+        "dailyVolatility": 0.024164769237801895,
+        "worstDailyLoss": 0.055279117535400046,
+        "maxDrawdown": 0.25008083458396513,
+        "meanGross": 0.5926220505494513,
+        "turnover": 2.31091455075515
+      },
+      "10": {
+        "terminalReturn": 0.0904233314067997,
+        "dailyVolatility": 0.024143948153476542,
+        "worstDailyLoss": 0.055299130043586,
+        "maxDrawdown": 0.25065491074573987,
+        "meanGross": 0.5926220505494513,
+        "turnover": 2.31091455075515
+      },
+      "25": {
+        "terminalReturn": 0.08664798013695196,
+        "dailyVolatility": 0.024113312090006042,
+        "worstDailyLoss": 0.0553291488058647,
+        "maxDrawdown": 0.25151524260432734,
+        "meanGross": 0.5926220505494513,
+        "turnover": 2.31091455075515
+      }
+    },
+    "shrunk": {
+      "0": {
+        "terminalReturn": 0.05391914471021764,
+        "dailyVolatility": 0.020761043654762442,
+        "worstDailyLoss": 0.0475056825122,
+        "maxDrawdown": 0.23085801369748338,
+        "meanGross": 0.5249365120879125,
+        "turnover": 1.911494490324842
+      },
+      "10": {
+        "terminalReturn": 0.05190622078823348,
+        "dailyVolatility": 0.020743668410956765,
+        "worstDailyLoss": 0.04751459144868331,
+        "maxDrawdown": 0.23129162838031736,
+        "meanGross": 0.5249365120879125,
+        "turnover": 1.911494490324842
+      },
+      "25": {
+        "terminalReturn": 0.0488929650213088,
+        "dailyVolatility": 0.02071812600870022,
+        "worstDailyLoss": 0.047527954853408216,
+        "maxDrawdown": 0.23194160499643968,
+        "meanGross": 0.5249365120879125,
+        "turnover": 1.911494490324842
+      }
+    }
+  },
+  "limitations": "Exposed historical development. Fixed hypothetical long weights, not actual bot signals. Close-to-close returns with assumed availability +60s; next-close proxy, not executable at prior close. Cost sensitivity approximates rebalancing turnover using drift; no funding, spread, fills, slippage or liquidation modeled. No prospective result. Exact integer grid oracle executed here; Haskell test authored, not executed."
+}
