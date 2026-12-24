@@ -14,6 +14,9 @@ executable trader-hs
                      , Trader.BinanceTradeAnalysis
                      , Trader.Api.Routes
                      , Trader.App.AutoStartBackoff
+                     , Trader.App.FleetPreflightBackoff
+                     , Trader.App.FleetPreflightGate
+                     , Trader.App.TransientPreflightBackoff
                      , Trader.App.BinanceProbe
                      , Trader.App.Csv
                      , Trader.App.Env
@@ -72,6 +75,7 @@ executable trader-hs
                      , Trader.Optimizer.Random
                      , Trader.OrderExecution
                      , Trader.Ops.ComboParameters
+                     , Trader.Ops.ComboRowContent
                      , Trader.Ops.Migrations
                      , Trader.Ops.GraduationTrace
                      , Trader.Optimizer.Json
@@ -299,6 +303,7 @@ test-suite trader-tests
   main-is:             TestMain.hs
   other-modules:       Trader.Binance
                      , Trader.Ops.ComboParameters
+                     , Trader.Ops.ComboRowContent
                      , Trader.Ops.Migrations
                      , Trader.Ops.GraduationTrace
                      , Trader.Test.OpsMigrations
@@ -308,6 +313,9 @@ test-suite trader-tests
                      , Trader.BinanceTradeAnalysis
                      , Trader.Api.Routes
                      , Trader.App.AutoStartBackoff
+                     , Trader.App.FleetPreflightBackoff
+                     , Trader.App.FleetPreflightGate
+                     , Trader.App.TransientPreflightBackoff
                      , Trader.App.BinanceProbe
                      , Trader.App.Env
                      , Trader.Cache
@@ -406,6 +414,11 @@ test-suite trader-tests
                      , Trader.Split
                      , Trader.Symbol
                      , Trader.Test.AutoStartBackoff
+                     , Trader.Test.FleetPreflightBackoff
+                     , Trader.Test.FleetPreflightGate
+                     , Trader.Test.TransientPreflightBackoff
+                     , Trader.Test.ComboRowContent
+                     , Trader.Test.OptimizerJson
                      , Trader.Test.BinanceProbe
                      , Trader.Test.Cors
                      , Trader.Test.FormalVerification

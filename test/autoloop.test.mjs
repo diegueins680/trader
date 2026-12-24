@@ -1896,17 +1896,17 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(hetznerTrading, /^TRADER_BOT_DISABLED_SYMBOLS=MATICUSDT$/m);
   assert.match(
     hetznerTrading,
-    /^TRADER_BOT_SYMBOLS=SOLUSDT,BCHUSDT,NEARUSDT,ARBUSDT,DOGEUSDT,ETHUSDT,AAVEUSDT,LINKUSDT,UNIUSDT$/m,
+    /^TRADER_BOT_SYMBOLS=UNIUSDT,ARBUSDT,NEARUSDT,BCHUSDT,DOTUSDT,ETCUSDT$/m,
   );
-  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS=9$/m);
-  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS_STARTUP=9$/m);
-  assert.match(hetznerTrading, /^TRADER_BOT_AUTOSTART_MAX_BOTS=9$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS=10$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS_STARTUP=10$/m);
+  assert.match(hetznerTrading, /^TRADER_BOT_AUTOSTART_MAX_BOTS=10$/m);
   assert.match(hetznerTrading, /^TRADER_BOT_START_MAX_SYMBOLS=8$/m);
   assert.match(hetznerTrading, /^TRADER_TOP_COMBOS_SYNC_EVERY_SEC=900$/m);
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_ROLLOUT_MODE=shadow/);
   assert.match(hetznerTrading, /TRADER_BOT_START_ADOPTION_RELAX_TARGET_COUNT=5/);
   assert.match(hetznerTrading, /TRADER_BOT_START_METHOD=ta_best/);
-  // The cap stays above every pinned combo's backtested minimum-size floor; the fleet ceiling bounds nine workers to 100%.
+  // The cap stays above every pinned combo's backtested minimum-size floor; the fleet ceiling bounds the workers to 100%.
   assert.match(hetznerTrading, /^TRADER_BOT_START_ADOPTION_MAX_POSITION_SIZE_CAP=0\.1666$/m);
   assert.match(hetznerTrading, /^TRADER_BOT_MAX_GROSS_EXPOSURE=1\.0$/m);
   assert.match(compose, /TRADER_BOT_MAX_GROSS_EXPOSURE: \$\{TRADER_BOT_MAX_GROSS_EXPOSURE:-\}/);
@@ -1914,7 +1914,7 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(main, /maxGrossExposure = tightenExposureLimit \(argMaxGrossExposure base\)/);
   assert.match(
     hetznerTrading,
-    /^TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS=[0-9a-f-]{36}(?:,[0-9a-f-]{36}){8}$/m,
+    /^TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS=[0-9a-f-]{36}(?:,[0-9a-f-]{36}){5}$/m,
   );
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_MAX_BOT_WEIGHT=0\.01/);
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_MAX_GROSS_WEIGHT=0\.05/);
@@ -1930,7 +1930,10 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(main, /topCombosSyncCanSkip settled fingerprint/);
   assert.match(main, /let runPass = withLoggedTopCombosBuildGate "sync" topCombosStore/);
   assert.match(main, /withTopCombosBuildGateObserved store observe \(action attemptId\)/);
-  assert.match(main, /Nothing -> withLoggedTopCombosBuildGate "response" topCombosStore \$ \\_ -> do/);
+  assert.match(main, /Nothing ->\s+(?:--[^\n]*\s+)*withLoggedTopCombosBuildGate "response" topCombosStore \$ \\_ -> do/);
+  // A stale body never bypasses the gate: its rebuild is single-flight and waits for the gate too.
+  assert.match(main, /claimed <- claimTopCombosResponseRefresh topCombosStore/);
+  assert.match(main, /withLoggedTopCombosBuildGate "response-refresh" topCombosStore \$ \\_ -> do/);
   const comboStore = await fs.readFile(new URL("../haskell/app/Trader/TopCombosStore.hs", import.meta.url), "utf8");
   assert.match(comboStore, /withTopCombosBuildGateObserved store observe action = mask \$ \\restore -> do[\s\S]*?withTopCombosBuildGate\s+store\s+\(/);
   assert.match(comboStore, /withTopCombosBuildGate store action = withMVar \(tcsBuildGate store\) \(const action\)/);
@@ -1990,6 +1993,7 @@ test("production research scopes can satisfy the portfolio evidence floor", asyn
   assert.match(flyResearch, /TRADER_OPTIMIZER_METHOD_WEIGHT_01 = "3"/);
   assert.match(flyResearch, /TRADER_OPTIMIZER_METHOD_WEIGHT_TA_REGIME_SWITCH = "3"/);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_LOOKBACK_WINDOWS=1100d/);
+  assert.match(hetznerResearch, /^TRADER_TOP_COMBOS_SYNC_EVERY_SEC=900$/m);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_LOOKBACK_HEADROOM_POINTS=64/);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_INTERVALS=6h/);
   assert.match(hetznerResearch, /TRADER_OPTIMIZER_TRIALS=4/);

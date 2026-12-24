@@ -125,7 +125,7 @@ import Trader.App.LiveRole (requireLiveOrderRole)
 import Trader.Cache (TtlCache, TtlCacheStats, cacheStats, fetchWithCache, insertCache, newTtlCacheWithMaxEntries)
 import Trader.Duration (parseIntervalSeconds)
 import Trader.Http (httpLbsWithRetry, newHttpManager, newVenueHttpManager, venueRetryConfig)
-import Trader.MarketDataIntegrity (MarketSeriesBar (..), validateMarketSeriesContinuity)
+import Trader.MarketDataIntegrity (MarketSeriesBar (..), marketDataContinuationIssue, nextMarketOpenTime, validateMarketSeriesContinuity)
 import Trader.OrderNumeric (renderOrderNumber, validateMarketNumbers, validateOrderNumber)
 import Trader.QuantityRounding (quantizeDownExact)
 import Trader.Text (normalizeKey)
@@ -1040,10 +1040,6 @@ fetchKlinesBetween env symbol interval startTime endTime = do
 
 fetchKlinesBetweenRaw :: BinanceEnv -> String -> String -> Int64 -> Int64 -> IO [Kline]
 fetchKlinesBetweenRaw env symbol interval startTime endTime = do
-    intervalMs <-
-        case parseIntervalSeconds interval of
-            Just sec | sec > 0 -> pure (fromIntegral sec * 1000)
-            _ -> throwIO (userError ("Invalid kline interval: " ++ show interval))
     let maxPerRequest = 1000
         path =
             case beMarket env of
@@ -1076,7 +1072,7 @@ fetchKlinesBetweenRaw env symbol interval startTime endTime = do
                         let acc' = acc ++ ksSorted
                             batchCount = length ksSorted
                             lastOpenTime = kOpenTime (last ksSorted)
-                            nextStart = lastOpenTime + intervalMs
+                            nextStart = lastOpenTime + 1
                         if batchCount < maxPerRequest || nextStart <= batchStart || nextStart > endTime
                             then pure acc'
                             else go nextStart acc'
@@ -1095,8 +1091,12 @@ normalizeClosedKlines interval now ks = do
     let sorted = sortOn kOpenTime ks
     validateKlineShapes sorted
     validateStrictKlineOpenTimes sorted
-    let closed = filter (klineIsClosed intervalMs now) sorted
-    validateMarketSeriesContinuity "Binance kline" intervalMs (map klineMarketSeriesBar closed)
+    let closed = filter (klineIsClosed interval now) sorted
+    case closed of
+        first : rest
+            | interval == "1M" ->
+                maybe (Right ()) Left (marketDataContinuationIssue interval (kOpenTime first) (map kOpenTime rest))
+        _ -> validateMarketSeriesContinuity "Binance kline" intervalMs (map klineMarketSeriesBar closed)
     pure closed
 
 klineMarketSeriesBar :: Kline -> MarketSeriesBar
@@ -1110,10 +1110,11 @@ klineMarketSeriesBar k =
         , msbVolume = Just (kVolume k)
         }
 
-klineIsClosed :: Int64 -> Int64 -> Kline -> Bool
-klineIsClosed intervalMs now k =
-    let closeTime = fromMaybe (kOpenTime k + intervalMs - 1) (kCloseTime k)
-     in closeTime < now
+klineIsClosed :: String -> Int64 -> Kline -> Bool
+klineIsClosed interval now k =
+    case kCloseTime k of
+        Just closeTime -> closeTime < now
+        Nothing -> maybe False (<= now) (nextMarketOpenTime interval (kOpenTime k))
 
 validateKlineShapes :: [Kline] -> Either String ()
 validateKlineShapes =

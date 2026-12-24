@@ -12,7 +12,7 @@ permissions:
 jobs:
   inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -69,11 +69,14 @@ jobs:
           const report=require('./evidence.json'), role=process.argv[2];
           const config=report.configuration;
           const checks={
-            ready:report.health?.ready===true && report.ready?.ready===true,
+            // The inspection polls /ready until it holds. /health reads the same flag once,
+            // so it can land in the window where a position scan is in flight.
+            ready:!report.health?.error && report.ready?.ready===true,
             role:report.role===role,
             leaderboard:!report.leaderboard?.error,
             journal:!report.journal?.error,
             fleet:!report.fleet?.error,
+            replay:role!=='trading' || (!report.replay?.error && report.replay?.totals?.failed===0),
             rolePolicy:role==='research'
               ? config?.TRADER_BOT_TRADE==='false' && config?.TRADER_BINANCE_LIVE==='false' && config?.TRADER_BOT_AUTOSTART==='false' && config?.TRADER_OPTIMIZER_ENABLED==='true'
               : config?.TRADER_BOT_TRADE==='true' && config?.TRADER_BINANCE_LIVE==='true' && config?.TRADER_OPTIMIZER_ENABLED==='false',

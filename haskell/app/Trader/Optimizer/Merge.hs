@@ -223,40 +223,41 @@ loadCombosFromJsonl path = do
             Just (Object rec) ->
                 let metrics = nestedMetricsObject rec
                  in case KM.lookup (Key.fromString "ok") rec of
-                        Just okVal | valueTruthyFlag okVal ->
-                            case comboFloatField "finalEquity" rec metrics of
-                                Nothing -> Nothing
-                                Just finalEq ->
-                                    let source =
-                                            case KM.lookup (Key.fromString "source") rec of
-                                                Just (String s) -> Just (T.unpack s)
-                                                _ -> Nothing
-                                        params =
-                                            case KM.lookup (Key.fromString "params") rec of
-                                                Just (Object p) -> p
-                                                _ -> KM.empty
-                                        objective = KM.lookup (Key.fromString "objective") rec >>= normalizeObjectiveValue
-                                        score = comboFloatField "score" rec metrics
-                                        openThr = KM.lookup (Key.fromString "openThreshold") rec >>= coerceThresholdValue
-                                        closeThr = KM.lookup (Key.fromString "closeThreshold") rec >>= coerceFloatValue
-                                        operations = KM.lookup (Key.fromString "operations") rec >>= coerceOperations
-                                        portfolioEvidence = KM.lookup (Key.fromString "portfolioEvidence") rec
-                                        createdAtMs = KM.lookup (Key.fromString "createdAtMs") rec >>= coerceIntValue
-                                        combo =
-                                            object
-                                                [ "finalEquity" .= finalEq
-                                                , "objective" .= objective
-                                                , "score" .= score
-                                                , "openThreshold" .= fmap thresholdJson openThr
-                                                , "closeThreshold" .= closeThr
-                                                , "createdAtMs" .= createdAtMs
-                                                , "source" .= source
-                                                , "metrics" .= metrics
-                                                , "operations" .= operations
-                                                , "portfolioEvidence" .= portfolioEvidence
-                                                , "params" .= Object params
-                                                ]
-                                     in Just combo
+                        Just okVal
+                            | valueTruthyFlag okVal && not (recordExplicitlyIneligible rec) ->
+                                case comboFloatField "finalEquity" rec metrics of
+                                    Nothing -> Nothing
+                                    Just finalEq ->
+                                        let source =
+                                                case KM.lookup (Key.fromString "source") rec of
+                                                    Just (String s) -> Just (T.unpack s)
+                                                    _ -> Nothing
+                                            params =
+                                                case KM.lookup (Key.fromString "params") rec of
+                                                    Just (Object p) -> p
+                                                    _ -> KM.empty
+                                            objective = KM.lookup (Key.fromString "objective") rec >>= normalizeObjectiveValue
+                                            score = comboFloatField "score" rec metrics
+                                            openThr = KM.lookup (Key.fromString "openThreshold") rec >>= coerceThresholdValue
+                                            closeThr = KM.lookup (Key.fromString "closeThreshold") rec >>= coerceFloatValue
+                                            operations = KM.lookup (Key.fromString "operations") rec >>= coerceOperations
+                                            portfolioEvidence = KM.lookup (Key.fromString "portfolioEvidence") rec
+                                            createdAtMs = KM.lookup (Key.fromString "createdAtMs") rec >>= coerceIntValue
+                                            combo =
+                                                object
+                                                    [ "finalEquity" .= finalEq
+                                                    , "objective" .= objective
+                                                    , "score" .= score
+                                                    , "openThreshold" .= fmap thresholdJson openThr
+                                                    , "closeThreshold" .= closeThr
+                                                    , "createdAtMs" .= createdAtMs
+                                                    , "source" .= source
+                                                    , "metrics" .= metrics
+                                                    , "operations" .= operations
+                                                    , "portfolioEvidence" .= portfolioEvidence
+                                                    , "params" .= Object params
+                                                    ]
+                                         in Just combo
                         _ -> Nothing
             _ -> Nothing
 
@@ -584,7 +585,8 @@ comboProcessingTier config combo
     | comboMinEdgeMeetsAdoptionFloor (comboParamDouble "minEdge" combo)
         && comboWalkForwardSharpeMeetsAdoptionFloor (comboWalkForwardSharpeMean combo)
         && comboWalkForwardSharpeStdMeetsAdoptionCeiling (comboWalkForwardSharpeStd combo)
-        && comboOpenThresholdWithinAdoptionCeiling (comboOpenThreshold combo) =
+        && comboOpenThresholdWithinAdoptionCeiling (comboOpenThreshold combo)
+        && comboIntrabarFillConservative combo =
         "deployable"
     | otherwise = "candidate"
 
@@ -625,6 +627,7 @@ comboProcessingReasons config combo =
                 | not (comboWalkForwardSharpeStdMeetsAdoptionCeiling (Just sharpeStd)) -> ["walk-forward-std-above-ceiling"]
                 | otherwise -> []
         , ["open-threshold-above-ceiling" | not (comboOpenThresholdWithinAdoptionCeiling (comboOpenThreshold combo))]
+        , ["intrabar-take-profit-first" | not (comboIntrabarFillConservative combo)]
         ]
 
 comboValidatedScore :: TopComboScoringConfig -> Combo -> Double
@@ -1247,6 +1250,29 @@ positivePeriodCount mPeriods =
     case mPeriods of
         Just periods | periods > 0 -> Just periods
         _ -> Nothing
+
+{- | The optimizer stamps every trial record with its own verdict
+(@eligible@), which carries the search filters and the multiple-testing
+haircut on the walk-forward Sharpe. A record it rejected must not reach the
+leaderboard. Records without the field (older files) are kept.
+-}
+recordExplicitlyIneligible :: KM.KeyMap Value -> Bool
+recordExplicitlyIneligible rec =
+    case KM.lookup (Key.fromString "eligible") rec of
+        Just (Bool False) -> True
+        _ -> False
+
+{- | Whether a combo was scored under the conservative intrabar rule. When a
+bar touches both the stop and the take-profit the real fill order is unknown;
+a backtest that assumes the take-profit fills first is not deployable evidence.
+-}
+comboIntrabarFillConservative :: Combo -> Bool
+comboIntrabarFillConservative combo =
+    case normalize <$> comboParamString "intrabarFill" combo of
+        Just fill -> fill `notElem` ["take-profit-first", "takeprofitfirst", "tp-first"]
+        Nothing -> True
+  where
+    normalize = map (\c -> if c == '_' then '-' else toLower c) . trim
 
 valueTruthyFlag :: Value -> Bool
 valueTruthyFlag value =

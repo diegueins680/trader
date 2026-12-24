@@ -42,6 +42,7 @@ module Trader.Optimizer.Optimize (
     priorTrialEdgeScore,
     priorTrialEdgeScoreWithConfig,
     priorTrialsFromValue,
+    priorTrialsForIntrabarRule,
     priorAgeDecayMultiplier,
     priorAgeDecayMultiplierWithMissingMultiplier,
     applyOptimizerCorrelationGuidance,
@@ -51,6 +52,7 @@ module Trader.Optimizer.Optimize (
     qualityPresetWeightFloor,
     readOptimizerRecordsSummary,
     runOptimizer,
+    trialIntrabarFill,
     sampleTakeProfitPartial,
 ) where
 
@@ -1951,7 +1953,7 @@ selectOptimizerPriorTrials args nowMs symbol intervals rawTrials =
     let eligible =
             filter
                 (priorTrialMeetsEvidence args symbol intervals)
-                rawTrials
+                (priorTrialsForIntrabarRule (oaPIntrabarTakeProfitFirst args) rawTrials)
         sorted = sortOn (Data.Ord.Down . priorTrialRankScore args nowMs) eligible
         fraction = clamp (oaPriorTopFraction args) 0 1
         total = length sorted
@@ -1963,6 +1965,27 @@ selectOptimizerPriorTrials args nowMs symbol intervals rawTrials =
                     let byFraction = ceiling (fromIntegral total * fraction :: Double)
                      in max (max 0 (oaPriorMinSamples args)) byFraction
      in selectDiversePriorTrials diversityCap (min total requested) sorted
+
+{- | The board rows a run may learn from, given its take-profit-first
+probability. At 0 every trial runs stop-first ('trialIntrabarFill'), but a row
+scored with the take-profit filling first is ranked on fills no trial of the run
+simulates. Kept, it would steer the empirical priors, the prior seeds and the
+surrogate toward parameters that only look good under that assumption, so it is
+dropped. A row without an intrabar rule counts as stop-first, as it does for
+adoption. A positive probability keeps every row.
+-}
+priorTrialsForIntrabarRule :: Double -> [PriorTrial] -> [PriorTrial]
+priorTrialsForIntrabarRule pTakeProfitFirst trials
+    | pTakeProfitFirst <= 0 = filter priorTrialIntrabarFillConservative trials
+    | otherwise = trials
+
+priorTrialIntrabarFillConservative :: PriorTrial -> Bool
+priorTrialIntrabarFillConservative trial =
+    case normalize <$> stringField ["intrabarFill"] (ptParams trial) of
+        Just fill -> fill `notElem` ["take-profit-first", "takeprofitfirst", "tp-first"]
+        Nothing -> True
+  where
+    normalize = map (\c -> if c == '_' then '-' else toLower c)
 
 selectDiversePriorTrials :: Int -> Int -> [PriorTrial] -> [PriorTrial]
 selectDiversePriorTrials diversityCap requested trials
@@ -3031,6 +3054,7 @@ data OptimizerArgs = OptimizerArgs
     , oaSearchMaxWfSharpeStd :: !Double
     , oaWfSharpeStdScorePenalty :: !Double
     , oaWfSharpeTrialsHaircut :: !Double
+    , oaWfSharpeTrialsPrior :: !Int
     , oaTuneObjective :: !String
     , oaTunePenaltyMaxDrawdown :: !Double
     , oaTunePenaltyTurnover :: !Double
@@ -6634,6 +6658,9 @@ runOptimizer args0 = do
                                                                                     else max maxWfSharpeStd raw
                                                                         wfSharpeStdScorePenalty = max 0 (oaWfSharpeStdScorePenalty args)
                                                                         wfSharpeTrialsHaircut = max 0 (oaWfSharpeTrialsHaircut args)
+                                                                        -- Selection happens over every trial ever scored on this
+                                                                        -- symbol/interval window, not just this invocation's.
+                                                                        haircutTrials = trials + max 0 (oaWfSharpeTrialsPrior args)
                                                                         priorTrials =
                                                                             selectOptimizerPriorTrials
                                                                                 args
@@ -7046,10 +7073,11 @@ runOptimizer args0 = do
                                                                                                                 (params0, rng1) = perturbTrialParams barsMin barsMax scaleDouble scaleInt base rng
                                                                                                              in (params0, rng1, "survivor-perturb")
                                                                                 (paramsGuided, _, guided) = applyOptimizerCorrelationGuidance correlationGuidance params0 guidanceRng
-                                                                                (params, transformedLabel) =
+                                                                                (paramsTransformed, transformedLabel) =
                                                                                     case mTransform of
                                                                                         Nothing -> (paramsGuided, Nothing)
                                                                                         Just (label, transform) -> (normalizeTrialParams (transform paramsGuided), Just label)
+                                                                                params = paramsTransformed{tpIntrabarFill = trialIntrabarFill pIntrabarTakeProfitFirst (tpIntrabarFill paramsTransformed)}
                                                                                 originGuided = if guided then origin0 ++ "+correlation-guidance" else origin0
                                                                                 originTransformed = maybe originGuided (\label -> originGuided ++ "+" ++ label) transformedLabel
                                                                                 origin = if isJust mPerturbScale then originTransformed ++ "+cma-local" else originTransformed
@@ -7149,7 +7177,7 @@ runOptimizer args0 = do
                                                                                                                                                                                                                                     Just wfSummary ->
                                                                                                                                                                                                                                         let wfSharpeMean = metricFloat (Just wfSummary) "sharpeMean" 0
                                                                                                                                                                                                                                             wfSharpeStd = metricFloat (Just wfSummary) "sharpeStd" 0
-                                                                                                                                                                                                                                         in if minWfSharpeMean > 0 && deflatedWfSharpeMean wfSharpeTrialsHaircut trials (wfEvaluatedFolds (trStdoutJson tr0) (tpWalkForwardFolds (trParams tr0))) wfSharpeMean wfSharpeStd < minWfSharpeMean
+                                                                                                                                                                                                                                         in if minWfSharpeMean > 0 && deflatedWfSharpeMean wfSharpeTrialsHaircut haircutTrials (wfEvaluatedFolds (trStdoutJson tr0) (tpWalkForwardFolds (trParams tr0))) wfSharpeMean wfSharpeStd < minWfSharpeMean
                                                                                                                                                                                                                                                 then (False, Just (printf "wfSharpeMean<%.3f" minWfSharpeMean), Nothing)
                                                                                                                                                                                                                                                 else
                                                                                                                                                                                                                                                     if maxWfSharpeStd > 0 && wfSharpeStd > maxWfSharpeStd
@@ -8096,6 +8124,17 @@ pickParentPair rankBias parents rng0 =
                 pi' = fromMaybe p0 (listToMaybe (drop i parents))
                 pj' = fromMaybe p1 (listToMaybe (drop j' parents))
              in Just ((pi', pj'), rng2)
+
+{- | The intrabar fill rule a trial runs with. Fresh samples draw it with the
+@--p-intrabar-take-profit-first@ probability, but survivor crossover, perturbation
+and board priors copy it from a parent. With the probability at 0 every trial is
+stop-first whatever its origin, so take-profit-first parents on the board cannot
+breed take-profit-first children that adoption and pinning would refuse.
+-}
+trialIntrabarFill :: Double -> String -> String
+trialIntrabarFill pTakeProfitFirst inherited
+    | pTakeProfitFirst <= 0 = "stop-first"
+    | otherwise = inherited
 
 crossoverTrialParams :: TrialParams -> TrialParams -> Rng -> (TrialParams, Rng)
 crossoverTrialParams a b rng0 =

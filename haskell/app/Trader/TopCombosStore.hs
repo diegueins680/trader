@@ -1,4 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
+-- The leaderboard sync's merge, sanitizing and identity keys run here on every pass
+-- over thousands of rows; the executable otherwise builds at -O0.
+{-# OPTIONS_GHC -O1 #-}
 
 module Trader.TopCombosStore (
     TopCombosSyncFingerprint (..),
@@ -7,6 +10,8 @@ module Trader.TopCombosStore (
     topCombosSyncCanSkip,
     topCombosSyncFingerprintComplete,
     withTopCombosBuildGate,
+    claimTopCombosResponseRefresh,
+    releaseTopCombosResponseRefresh,
     TopCombosBuildGateEvent (..),
     withTopCombosBuildGateObserved,
     writeTopCombosBuildGateEvent,
@@ -92,6 +97,7 @@ import Control.Concurrent (ThreadId, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newMVar, withMVar)
 import Control.Exception (SomeException, bracket, finally, mask, throwIO)
 import Control.Monad (when)
+import Crypto.Hash (Digest, SHA256, hash)
 import Data.Aeson (object, toJSON, (.=))
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AK
@@ -99,15 +105,17 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Aeson.Types as AT
 import Data.Bool (bool)
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Lazy as BL
 import Data.Char (isSpace)
 import qualified Data.HashMap.Strict as HM
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', atomicWriteIORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
-import Data.List (dropWhileEnd, foldl', intercalate, isInfixOf, isPrefixOf, sortBy, sortOn)
+import Data.List (dropWhileEnd, find, foldl', intercalate, isInfixOf, isPrefixOf, sortBy, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe, maybeToList)
 import qualified Data.Maybe
+import qualified Data.Scientific as Sci
 import qualified Data.Set as Set
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
@@ -162,6 +170,8 @@ data TopCombosStore = TopCombosStore
     -- ^ Serializes full leaderboard decodes and merges (see 'withTopCombosBuildGate').
     , tcsResponseCache :: !(IORef (Maybe (String, BS.ByteString)))
     -- ^ Last encoded @/optimizer/combos@ body with the fingerprint it was built for.
+    , tcsResponseRefreshing :: !(IORef Bool)
+    -- ^ True while a background rebuild of 'tcsResponseCache' is queued or running.
     }
 
 data TopCombosMergeStats = TopCombosMergeStats
@@ -176,7 +186,27 @@ newTopCombosStore path historyDir = do
     lock <- newMVar ()
     gate <- newMVar ()
     cache <- newIORef Nothing
-    pure TopCombosStore{tcsPath = path, tcsHistoryDir = historyDir, tcsLock = lock, tcsBuildGate = gate, tcsResponseCache = cache}
+    refreshing <- newIORef False
+    pure
+        TopCombosStore
+            { tcsPath = path
+            , tcsHistoryDir = historyDir
+            , tcsLock = lock
+            , tcsBuildGate = gate
+            , tcsResponseCache = cache
+            , tcsResponseRefreshing = refreshing
+            }
+
+{- | Claim the single background refresh slot of the response cache. True means the
+caller owns it and must release it with 'releaseTopCombosResponseRefresh'; False means
+a refresh is already queued or running, so the caller starts none.
+-}
+claimTopCombosResponseRefresh :: TopCombosStore -> IO Bool
+claimTopCombosResponseRefresh store =
+    atomicModifyIORef' (tcsResponseRefreshing store) (\busy -> (True, not busy))
+
+releaseTopCombosResponseRefresh :: TopCombosStore -> IO ()
+releaseTopCombosResponseRefresh store = atomicWriteIORef (tcsResponseRefreshing store) False
 
 {- | Run one full leaderboard decode-and-merge at a time. Each is a multi-gigabyte
 transient, and two overlapping ones (a sync pass plus a request, or two browser tabs)
@@ -460,7 +490,10 @@ writeTopCombosValue path val = do
             case tempResult of
                 Left e -> pure (Left ("Failed to create temp top combos file: " ++ show e))
                 Right (tmpPath, handle) -> do
-                    writeResult <- trySync (BL.hPut handle (encodePretty filteredVal <> "\n")) :: IO (Either SomeException ())
+                    -- Compact, not pretty: readers parse JSON either way, object keys keep their
+                    -- sorted order, and the pretty form took several times longer to write and
+                    -- made every replica read and upload larger.
+                    writeResult <- trySync (BL.hPut handle (Aeson.encode filteredVal <> "\n")) :: IO (Either SomeException ())
                     closeResult <- trySync (hClose handle) :: IO (Either SomeException ())
                     case writeResult of
                         Left e -> do
@@ -499,7 +532,21 @@ sanitizeTopCombosValue :: Aeson.Value -> (Aeson.Value, Int)
 sanitizeTopCombosValue = sanitizeTopCombosValueWithRetention Set.empty
 
 sanitizeTopCombosValueWithRetention :: Set.Set T.Text -> Aeson.Value -> (Aeson.Value, Int)
-sanitizeTopCombosValueWithRetention retained val =
+sanitizeTopCombosValueWithRetention = sanitizeTopCombosValueWith False
+
+{- | Sanitize with the tombstone check of every row that sanitizing leaves unchanged and
+that carries its own freshness deferred to the caller. Only a merge may use this: it
+checks every surviving row against the union of all payloads' tombstones, which holds
+each of this payload's tombstones at the same or a later drop time, so for such a row
+(same identity, same freshness) its check here would add nothing. Extraction fills a
+missing creation stamp from the payload's @generatedAtMs@, so a row without its own
+freshness is still checked here, as is a row sanitizing changes.
+-}
+sanitizeTopCombosValueForMerge :: Set.Set T.Text -> Aeson.Value -> Aeson.Value
+sanitizeTopCombosValueForMerge retained = fst . sanitizeTopCombosValueWith True retained
+
+sanitizeTopCombosValueWith :: Bool -> Set.Set T.Text -> Aeson.Value -> (Aeson.Value, Int)
+sanitizeTopCombosValueWith deferUnchangedTombstones retained val =
     case val of
         Aeson.Object o ->
             case KM.lookup (AK.fromString "combos") o of
@@ -508,11 +555,12 @@ sanitizeTopCombosValueWithRetention retained val =
                         combosList = V.toList combos
                         (kept, changed) = foldl' apply ([], 0) combosList
                         apply (acc, count) comboVal =
-                            if comboExcludedBySanitization retained dropTombstones comboVal
-                                then (acc, count + 1)
-                                else
-                                    let (comboVal', updated) = sanitizeComboValue comboVal
-                                     in (comboVal' : acc, count + if updated then 1 else 0)
+                            let (comboVal', updated) = sanitizeComboValue comboVal
+                                deferred = deferUnchangedTombstones && not updated && isJust (comboBacktestFreshnessMs comboVal)
+                                tombstoned = not deferred && comboDroppedByTombstones dropTombstones comboVal
+                             in if tombstoned || comboExcludedBeforeMerge retained comboVal
+                                    then (acc, count + 1)
+                                    else (comboVal' : acc, count + if updated then 1 else 0)
                         combosOut = Aeson.Array (V.fromList (reverse kept))
                         o' = insertComboDropTombstones dropTombstones (KM.insert (AK.fromString "combos") combosOut o)
                      in (Aeson.Object o', changed)
@@ -547,11 +595,16 @@ topCombosHaveAtLeastWithRetention retained minimumCount val
 
 comboExcludedBySanitization :: Set.Set T.Text -> M.Map BS.ByteString Int64 -> Aeson.Value -> Bool
 comboExcludedBySanitization retained tombstones comboVal =
+    -- Existing tombstones remain authoritative.
+    comboDroppedByTombstones tombstones comboVal || comboExcludedBeforeMerge retained comboVal
+
+-- | Sanitization's exclusions other than tombstones.
+comboExcludedBeforeMerge :: Set.Set T.Text -> Aeson.Value -> Bool
+comboExcludedBeforeMerge retained comboVal =
     -- Refreshed below-floor evidence must reach the merge, where it can beat
     -- a stale profitable copy and become a tombstone. Retention keeps adverse
-    -- evidence visible, while existing tombstones remain authoritative.
-    comboDroppedByTombstones tombstones comboVal
-        || (not (comboEquityMeetsMinimum comboVal) && not (comboCarriesRefreshStamp comboVal) && not (comboIsRetained retained comboVal))
+    -- evidence visible.
+    (not (comboEquityMeetsMinimum comboVal) && not (comboCarriesRefreshStamp comboVal) && not (comboIsRetained retained comboVal))
         || (not (comboOpenThresholdDeployable comboVal) && not (comboIsRetained retained comboVal))
 
 comboOpenThresholdDeployable :: Aeson.Value -> Bool
@@ -1617,6 +1670,16 @@ comboParamString key val = do
              in if null raw then Nothing else Just raw
         _ -> Nothing
 
+{- | Whether a combo was scored under the conservative intrabar rule. When a
+bar touches both the stop and the take-profit the real fill order is unknown;
+a backtest that assumes the take-profit fills first is not deployable evidence.
+-}
+comboIntrabarFillConservative :: Aeson.Value -> Bool
+comboIntrabarFillConservative val =
+    case T.toLower . T.replace "_" "-" . T.strip . T.pack <$> comboParamString "intrabarFill" val of
+        Just fill -> fill `notElem` ["take-profit-first", "takeprofitfirst", "tp-first"]
+        Nothing -> True
+
 comboParamDouble :: String -> Aeson.Value -> Maybe Double
 comboParamDouble key val = do
     params <- comboMetricObject "params" val
@@ -1674,7 +1737,8 @@ comboProcessingTier val
     | comboMinEdgeMeetsAdoptionFloor (comboParamDouble "minEdge" val)
         && comboWalkForwardSharpeMeetsAdoptionFloor (comboWalkForwardSharpeMeanValue val)
         && comboWalkForwardSharpeStdMeetsAdoptionCeiling (comboWalkForwardSharpeStdValue val)
-        && comboOpenThresholdWithinAdoptionCeiling (comboTopLevelThreshold "openThreshold" val) =
+        && comboOpenThresholdWithinAdoptionCeiling (comboTopLevelThreshold "openThreshold" val)
+        && comboIntrabarFillConservative val =
         "deployable"
     | otherwise = "candidate"
   where
@@ -1724,6 +1788,7 @@ comboProcessingReasons val =
                 | not (comboWalkForwardSharpeStdMeetsAdoptionCeiling (Just sharpeStd)) -> ["walk-forward-std-above-ceiling"]
                 | otherwise -> []
         , ["open-threshold-above-ceiling" | not (comboOpenThresholdWithinAdoptionCeiling (comboTopLevelThreshold "openThreshold" val))]
+        , ["intrabar-take-profit-first" | not (comboIntrabarFillConservative val)]
         ]
 
 comboValidatedScore :: Aeson.Value -> Double
@@ -1859,16 +1924,32 @@ mergeTopCombosPayloadsWithStatsAndDeployableOverrides = mergeTopCombosPayloadsWi
 mergeTopCombosPayloadsWithStatsAndRetention :: Set.Set T.Text -> [T.Text] -> Int -> Int64 -> [Aeson.Value] -> (Aeson.Value, TopCombosMergeStats)
 mergeTopCombosPayloadsWithStatsAndRetention retained deployableOverrides maxItems now payloads =
     let rawCount = sum (map payloadComboCount payloads)
-        sanitized = map (fst . sanitizeTopCombosValueWithRetention retained) payloads
+        sanitized = map (sanitizeTopCombosValueForMerge retained) payloads
         dropTombstones = mergeComboDropTombstones sanitized
-        combos =
-            concatMap
-                (filter (not . comboDroppedByTombstones dropTombstones) . extractCombos)
-                sanitized
+        -- Every row is checked against the union of tombstones here (sanitizing deferred
+        -- that check to this one). The replicas mostly hold the same rows, so each distinct
+        -- identity's merge and drop keys, two pretty encodings and hashes, are computed once.
+        keyedCombos = keepUntombstoned HM.empty (concatMap extractCombos sanitized)
+        keepUntombstoned _ [] = []
+        keepUntombstoned memo (combo : rest) =
+            let fields = comboIdentityFields combo
+                (keys@(mergeKey, dropKeys), memo') =
+                    case HM.lookup fields memo >>= find (comboIdentityFieldsExactlyEqual fields . fst) of
+                        Just (_, known) -> (known, memo)
+                        Nothing ->
+                            let mergeKey' = comboMergeKey combo
+                                computed = (mergeKey', comboDropIdentityKeysWith mergeKey' combo)
+                             in (computed, HM.insertWith (++) fields [(fields, computed)] memo)
+                dropped = not (M.null dropTombstones) && comboDroppedByTombstoneKeys dropTombstones dropKeys combo
+             in keys `seq`
+                    if dropped
+                        then keepUntombstoned memo' rest
+                        else (combo, mergeKey) : keepUntombstoned memo' rest
+        combos = map fst keyedCombos
         payloadSource = listToMaybe (Data.Maybe.mapMaybe extractPayloadSource sanitized)
         payloadMetadata = mergePayloadMetadata sanitized
-        retainedIdentities = Set.fromList (Data.Maybe.mapMaybe comboMergeKey (filter (comboIsRetained retained) combos))
-        mergedMap = foldl' (mergeCombo retainedIdentities) M.empty combos
+        retainedIdentities = Set.fromList [key | (combo, Just key) <- keyedCombos, comboIsRetained retained combo]
+        mergedMap = foldl' (mergeCombo retainedIdentities) M.empty keyedCombos
         mergedValues = M.elems mergedMap
         belowFloorMerged = filter (\combo -> not (comboEquityMeetsMinimum combo) && not (comboIsRetained retained combo)) mergedValues
         eligibleMerged = filter (\combo -> comboEquityMeetsMinimum combo || comboIsRetained retained combo) mergedValues
@@ -1948,8 +2029,8 @@ mergeTopCombosPayloadsWithStatsAndRetention retained deployableOverrides maxItem
             || key == AK.fromString "combos"
             || key == comboDropTombstonesKey
 
-    mergeCombo retainedIdentities acc comboVal =
-        case comboMergeKey comboVal of
+    mergeCombo retainedIdentities acc (comboVal, mergeKey) =
+        case mergeKey of
             Nothing -> acc
             Just identity | not (comboIsRetained retained comboVal) && Set.member identity retainedIdentities -> acc
             Just identity ->
@@ -2033,12 +2114,30 @@ comboDropTombstoneMap val =
                 pure (M.insertWith max key droppedAt acc)
             _ -> acc
 
+{- | Read a stored tombstone key. Keys are stored as a digest of the identity; a legacy
+key, the full pretty-printed identity, is digested here so both forms match.
+-}
 comboIdentityKeyFromJson :: Aeson.Value -> Maybe BS.ByteString
 comboIdentityKeyFromJson raw =
     case raw of
         Aeson.String txt
-            | not (T.null txt) -> Just (TE.encodeUtf8 txt)
+            | T.null txt -> Nothing
+            | otherwise ->
+                let bytes = TE.encodeUtf8 txt
+                 in Just (if comboDropDigestPrefix `BS.isPrefixOf` bytes then bytes else comboDropIdentityDigest bytes)
         _ -> Nothing
+
+{- | Tombstones only need identity equality, and each full identity is a pretty-printed
+parameter set of about 12 kB. With tens of thousands of tombstones that text was most of
+the leaderboard, decoded, merged, compared and written on every sync pass, so a SHA-256
+digest of the same bytes stands in for it.
+-}
+comboDropIdentityDigest :: BS.ByteString -> BS.ByteString
+comboDropIdentityDigest identity =
+    comboDropDigestPrefix <> BC.pack (show (hash identity :: Digest SHA256))
+
+comboDropDigestPrefix :: BS.ByteString
+comboDropDigestPrefix = "sha256:"
 
 comboIdentityKeyToJson :: BS.ByteString -> Aeson.Value
 comboIdentityKeyToJson = Aeson.String . TE.decodeUtf8
@@ -2065,8 +2164,14 @@ mergeComboDropTombstones =
     foldl' (M.unionWith max) M.empty . map comboDropTombstoneMap
 
 comboDroppedByTombstones :: M.Map BS.ByteString Int64 -> Aeson.Value -> Bool
-comboDroppedByTombstones tombstones comboVal =
-    any tombstoneApplies (comboDropIdentityKeys comboVal)
+comboDroppedByTombstones tombstones comboVal
+    | M.null tombstones = False
+    | otherwise = comboDroppedByTombstoneKeys tombstones (comboDropIdentityKeys comboVal) comboVal
+
+-- | Whether a tombstone under any of the combo's drop keys outdates its evidence.
+comboDroppedByTombstoneKeys :: M.Map BS.ByteString Int64 -> [BS.ByteString] -> Aeson.Value -> Bool
+comboDroppedByTombstoneKeys tombstones keys comboVal =
+    any tombstoneApplies keys
   where
     tombstoneApplies key =
         case M.lookup key tombstones of
@@ -2076,19 +2181,57 @@ comboDroppedByTombstones tombstones comboVal =
                     Nothing -> True
                     Just freshness -> droppedAt >= freshness
 
-comboDropIdentityKey :: Aeson.Value -> Maybe BS.ByteString
-comboDropIdentityKey = comboProcessingIdentityKey . comboWithoutSourceField
-
 legacyComboDropIdentityKey :: Aeson.Value -> Maybe BS.ByteString
 legacyComboDropIdentityKey = comboIdentityKey . comboWithoutSourceField
 
 comboDropIdentityKeys :: Aeson.Value -> [BS.ByteString]
-comboDropIdentityKeys comboVal =
+comboDropIdentityKeys comboVal = comboDropIdentityKeysWith (comboProcessingIdentityKey comboVal) comboVal
+
+{- | The digests a combo's tombstone may be stored under, given its processing identity
+key, which never reads the source field and so is also the source-free drop key.
+-}
+comboDropIdentityKeysWith :: Maybe BS.ByteString -> Aeson.Value -> [BS.ByteString]
+comboDropIdentityKeysWith processingKey comboVal =
     Set.toList $
         Set.fromList $
-            Data.Maybe.mapMaybe
-                ($ comboVal)
-                [comboDropIdentityKey, legacyComboDropIdentityKey]
+            map comboDropIdentityDigest $
+                maybeToList processingKey ++ maybeToList (legacyComboDropIdentityKey comboVal)
+
+{- | The fields a combo's merge and drop keys are computed from, and nothing else. Rows
+that agree on them share their keys, so a merge computes each key once per distinct
+identity rather than once per replica row.
+-}
+type ComboIdentityFields = (Maybe Aeson.Value, Maybe Aeson.Value, Maybe Aeson.Value, Maybe Aeson.Value)
+
+{- | Equality under which two rows' identity keys are the same bytes. Aeson's equality
+calls @1.0@ and @1@ equal, but they encode differently, so numbers are compared by
+their stored coefficient and exponent.
+-}
+comboIdentityFieldsExactlyEqual :: ComboIdentityFields -> ComboIdentityFields -> Bool
+comboIdentityFieldsExactlyEqual (a1, b1, c1, d1) (a2, b2, c2, d2) =
+    same a1 a2 && same b1 b2 && same c1 c2 && same d1 d2
+  where
+    same (Just x) (Just y) = valuesExactlyEqual x y
+    same Nothing Nothing = True
+    same _ _ = False
+
+valuesExactlyEqual :: Aeson.Value -> Aeson.Value -> Bool
+valuesExactlyEqual lhs rhs =
+    case (lhs, rhs) of
+        (Aeson.Number x, Aeson.Number y) -> Sci.coefficient x == Sci.coefficient y && Sci.base10Exponent x == Sci.base10Exponent y
+        (Aeson.Object x, Aeson.Object y) ->
+            KM.size x == KM.size y
+                && and (zipWith (\(kx, vx) (ky, vy) -> kx == ky && valuesExactlyEqual vx vy) (KM.toAscList x) (KM.toAscList y))
+        (Aeson.Array x, Aeson.Array y) -> V.length x == V.length y && V.and (V.zipWith valuesExactlyEqual x y)
+        _ -> lhs == rhs
+
+comboIdentityFields :: Aeson.Value -> ComboIdentityFields
+comboIdentityFields comboVal =
+    ( comboMetricValue "params" comboVal
+    , comboMetricValue "openThreshold" comboVal
+    , comboMetricValue "closeThreshold" comboVal
+    , comboMetricValue "objective" comboVal
+    )
 
 comboWithoutSourceField :: Aeson.Value -> Aeson.Value
 comboWithoutSourceField val =

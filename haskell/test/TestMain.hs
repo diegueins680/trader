@@ -24,6 +24,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as Set
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
 import qualified Data.Vector as V
 import Network.HTTP.Client (HttpException (..), HttpExceptionContent (..), parseRequest_, requestHeaders)
 import Options.Applicative (ParserResult (..), auto, defaultPrefs, execParserPure, info, long, option, switch, value)
@@ -36,8 +37,8 @@ import Trader.App.Env (canonicalizeUuidEnvValues)
 import Trader.App.Runtime (hashKeyHex, resolveTenantKeyFromParams, resolveTenantKeyFromPlatformParams, tenantKeyFromBinanceKeys, tenantKeyFromCoinbaseKeys)
 import Trader.Binance (BinanceTrade (..), FuturesPositionRisk (..), Kline (..), binanceExceptionSummary, futuresPositionRiskLeverageSane)
 import Trader.BinanceTradeAnalysis (attachBinanceTradeMaxPnl, binanceTradeMaxPnlKlineRanges)
-import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreTradeMemoryFromStatus)
-import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
+import Trader.BotSnapshotRecovery (TradeMemorySnapshotContext (..), restoreRiskHaltFromStatus, restoreTradeMemoryFromStatus)
+import Trader.BotStartSemantics (AdoptionEvidenceConfig (..), BacktestVerdict (..), adoptionMaxOpenThreshold, adoptionMaxPositionSizeCap, adoptionMaxWalkForwardSharpeStd, adoptionMinEdgeFloor, adoptionMinTradeCount, adoptionMinWalkForwardSharpeMean, backtestVerdictAborts, botStartSymbolDisabled, botStartupBacktestAborts, botStartupBacktestRoiAcceptable, botStartupBacktestVerdict, botStartupBacktestVerdictWithMinTrades, botStartupGuardShouldPrune, capAdoptedMaxPositionSize, capAdoptedMaxPositionSizeWithCap, capAdoptedMinPositionSize, capBotStartSymbolsPreservingOrphans, comboMinEdgeMeetsAdoptionFloor, comboMinEdgeMeetsAdoptionFloorWithConfig, comboOpenThresholdWithinAdoptionCeiling, comboTradeCountMeetsAdoptionFloor, comboTradeCountMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeMeetsAdoptionFloor, comboWalkForwardSharpeMeetsAdoptionFloorWithConfig, comboWalkForwardSharpeStdMeetsAdoptionCeiling, comboWalkForwardSharpeStdMeetsAdoptionCeilingWithConfig, defaultBotStartupBacktestMinTrades, deployableOverrideEvidenceEligible, filterBotStartAttemptsPreservingOrphans, orderRejectionDefinitive, prioritizeBotStartSymbols, queuedStartOrderErrorIssue, throttleBotStartSymbolsPreservingOrphans, tightenExposureLimit)
 import Trader.CapitalPreservation (
     CapitalPreservationConfig (..),
     CapitalPreservationReport (..),
@@ -181,7 +182,7 @@ import Trader.NeuralGovernor (
     neuralGovernorSizingMultiplier,
  )
 import Trader.OnlineStats (Welford (..), emptyWelford, updateWelford, varianceWelford)
-import Trader.Optimization (TuneConfig (..), TuneStats (..), defaultTuneConfig, sweepThresholdWithHLWith)
+import Trader.Optimization (TuneConfig (..), TuneObjective (..), TuneStats (..), defaultTuneConfig, sweepThresholdWithHLWith)
 import Trader.Optimizer.Common (AutoOptimizerScopeSelection (..), OptimizerAdmissionStats (..), autoOptimizerRequiredBarsForSweep, optimizerAdmissionStats, optimizerObjectiveArgs, selectAutoOptimizerScopes, selectAutoOptimizerScopesWithHeadroom)
 import qualified Trader.Optimizer.Common as OptimizerCommon
 import Trader.Optimizer.Merge (MergeArgs (..), runMerge)
@@ -217,10 +218,12 @@ import Trader.Optimizer.Optimize (
     priorAgeDecayMultiplierWithMissingMultiplier,
     priorTrialEdgeScore,
     priorTrialEdgeScoreWithConfig,
+    priorTrialsForIntrabarRule,
     priorTrialsFromValue,
     qualityPresetBudget,
     qualityPresetCeiling,
     qualityPresetWeightFloor,
+    trialIntrabarFill,
     wfEvaluatedFolds,
     wfSharpeTrialsHaircut,
  )
@@ -403,11 +406,13 @@ import Trader.SignalGates (
     PredictorLiveness (..),
     SignalGateConfig (..),
     SignalThresholdBoundary (..),
+    confidenceEntryScale,
     defaultSignalGateConfig,
     directionalityWeakBandConfirmed,
     directionalityWeakBandConfirmedWithConfig,
     directionalityWeakBandConfirmedWithPrediction,
     dynamicRangePct,
+    entrySizeForFloor,
     finiteDouble,
     mkSignalThresholdBoundary,
     normalizeSignalEntryEdge,
@@ -417,6 +422,7 @@ import Trader.SignalGates (
     signalDirectionalitySnapshot,
     signalDirectionalitySnapshotImplWithPrediction,
     signalDirectionalitySnapshotWithConfig,
+    signalDirectionalityWarmupCloses,
     signalEntryEdgeSpikeAuditWarning,
     signalEntryEdgeSpikeAuditWarningInterval,
     signalEntryEdgeSpikeConsecutiveOk,
@@ -455,8 +461,11 @@ import Trader.Test.AsyncSafe (asyncSafeSuite)
 import Trader.Test.AutoStartBackoff (autoStartBackoffSuite)
 import Trader.Test.BacktestGate (backtestGateSuite)
 import Trader.Test.BinanceProbe (binanceProbeSuite)
+import Trader.Test.ComboRowContent (comboRowContentSuite)
 import Trader.Test.Cors (corsSuite)
 import Trader.Test.DrainPool (drainPoolSuite)
+import Trader.Test.FleetPreflightBackoff (fleetPreflightBackoffSuite)
+import Trader.Test.FleetPreflightGate (fleetPreflightGateSuite)
 import Trader.Test.FormalVerification (formalVerificationSuite)
 import Trader.Test.GracefulShutdown (gracefulShutdownSuite, workerRegistrySuite)
 import Trader.Test.LiveRole (liveRoleSuite)
@@ -464,6 +473,7 @@ import Trader.Test.ManualTradeOwnership (manualTradeOwnershipSuite)
 import Trader.Test.MarketRisk (marketRiskSuite)
 import Trader.Test.NeuralGovernorRollout (neuralGovernorRolloutSuite)
 import Trader.Test.OnlineNeural (runOnlineNeuralTests)
+import Trader.Test.OptimizerJson (optimizerJsonSuite)
 import Trader.Test.OrderNumeric (orderNumericSuite)
 import Trader.Test.QuantityRounding (quantityRoundingSuite)
 import Trader.Test.Readiness (readinessSuite)
@@ -471,6 +481,7 @@ import Trader.Test.ResearchPolicy (runResearchPolicyTests)
 import Trader.Test.Revenue (revenueSuite)
 import Trader.Test.TechnicalAnalysis (runTechnicalAnalysisTests)
 import Trader.Test.TradeLogRiskState (tradeLogRiskStateSuite)
+import Trader.Test.TransientPreflightBackoff (transientPreflightBackoffSuite)
 import Trader.Test.WorkerPublication (workerPublicationSuite)
 import Trader.ThresholdCalibration (
     CalibrationMethod (..),
@@ -551,6 +562,7 @@ import Trader.Trading (
     BacktestCostAttribution (..),
     BacktestResult (..),
     EnsembleConfig (..),
+    ExchangeCloseBooking (..),
     ExitReason (..),
     IntrabarFill (..),
     OutcomeWeightConfig (..),
@@ -559,6 +571,7 @@ import Trader.Trading (
     StepMeta (..),
     Trade (..),
     TradeEntrySource (..),
+    armedMinExpectancy,
     defaultTriLayerPriceActionBodyOpenThresholdMult,
     desiredSide1,
     edgeHeadroomOk,
@@ -566,6 +579,7 @@ import Trader.Trading (
     emptyBacktestCostAttribution,
     entryEdge,
     entryGatesOk,
+    exchangeCloseBooking,
     exitReasonFromCode,
     feeBufferOk,
     mkEntryGateState,
@@ -625,6 +639,9 @@ main = do
     testMarketContextAlignsPeerKlinesByOpenTime
     testOrderIntentUsesCloseDirectionForExistingPositions
     testVolConfHoldPreservesLivePosition
+    testRiskHaltSurvivesRestart
+    testMinExpectancyArmsAfterWarmup
+    testExchangeCloseBooksStopLoss
     testLongShortFlipCountsExitAndEntryTurnover
     testIntrabarTakeProfitUsesExitBarCost
     testIntrabarRoundTripRecordsExposure
@@ -741,6 +758,7 @@ main = do
     testMarketDataFreshnessAndContinuationInvariant
     testSignalGateEntryEdgeSpikeCapRegression
     testSignalGateNonFiniteEvidenceFailsClosed
+    testEntrySizeForFloorUsesEngineBase
     testSignalGateNonFiniteConfigFailsClosed
     testSignalGateEntryEdgeSpikeAuditWarning
 
@@ -756,6 +774,10 @@ main = do
     testSignalGatesPublicSurfaceRegression
     testSignalGateVolTargetPrecedesCloud
     testDecisionParitySharedGatePrecedence
+    testBacktestAppliesLiveDirectionalityGate
+    testBacktestHeadroomReadsConfiguredMultiple
+    testBacktestDirectionalityGateSeesClosesBeforeSlice
+    testSweepFoldsKeepDirectionalityHistory
     testTradingPublicSurfaceRegression
     testKellyLiteBacktestSizingRegression
     testPositionSizeScaleSanityInvariant
@@ -817,6 +839,8 @@ main = do
     testBacktestRefreshBatchesPrioritizeRankedCombos
     testLiveComboFreshnessRequiresRecentBacktestEvidence
     testPrunedBacktestTombstonePreventsStaleResurrection
+    testLegacyTombstoneKeysStillDropCombos
+    testMergeKeepsNumberSpellingsDistinct
     testKeepAllUpdateKeepsUnprofitableComboStamped
     testTradeOutcomeWeightsSemantics
     testTradeOutcomeWeightsIncludeNewClose
@@ -872,6 +896,7 @@ main = do
     testOptimizerTechniqueSummaryTruthfulRegression
     testOptimizerPriorEdgeScoreRegression
     testOptimizerPriorParserCarriesFreshEvidenceRegression
+    testOptimizerPriorsSkipTakeProfitFirstRowsRegression
     testOptimizerPriorAgeDecayMissingTimestampRegression
     testOptimizerPriorAgeAdjustedScoreRegression
     testOptimizerOverfitAuditReportsSelectionRisk
@@ -960,6 +985,11 @@ main = do
     runSuite "neuralGovernorRollout" neuralGovernorRolloutSuite
     runSuite "binanceProbe" binanceProbeSuite
     runSuite "autoStartBackoff" autoStartBackoffSuite
+    runSuite "fleetPreflightBackoff" fleetPreflightBackoffSuite
+    runSuite "fleetPreflightGate" fleetPreflightGateSuite
+    runSuite "transientPreflightBackoff" transientPreflightBackoffSuite
+    runSuite "comboRowContent" comboRowContentSuite
+    runSuite "optimizerJson" optimizerJsonSuite
     runSuite "revenue" revenueSuite
 
 runSuite :: String -> [(String, IO ())] -> IO ()
@@ -5705,6 +5735,8 @@ sampleEnsembleConfig =
         , ecIntrabarFill = StopFirst
         , ecMaxPositionSize = 1
         , ecSignalGateConfig = defaultSignalGateConfig
+        , ecDirectionalityGateHysteresis = Nothing
+        , ecDirectionalityWarmupCloses = V.empty
         , ecEntryEdgeSpikeAuditOnly = False
         , ecMinSignalToNoise = 0
         , ecSnrSizeWeight = 0
@@ -6041,6 +6073,38 @@ testSignalGateEntryEdgeSpikeCapRegression = do
 -- Non-finite evidence must not exploit audit-only or optional-cap paths to
 -- authorize an entry. This bounded grid covers NaN and both infinities at the
 -- edge, confidence, volatility, trend, and regime gate boundaries.
+testEntrySizeForFloorUsesEngineBase :: IO ()
+testEntrySizeForFloorUsesEngineBase = do
+    let near a b = abs (a - b) < 1e-12
+    assert
+        "a unit-base method compares the floor with the engine's size, not the smaller live size"
+        (near (entrySizeForFloor True 0.1666 0.165 0.066) 0.165)
+    assert
+        "live-only amplification does not raise the compared size"
+        (near (entrySizeForFloor True 0.2 0.1 0.2) 0.1)
+    assert
+        "the compared size is capped at the maximum position size"
+        (near (entrySizeForFloor True 0.1666 0.66 0.066) 0.1666)
+    assert
+        "other methods compare the live scaled size itself"
+        (near (entrySizeForFloor False 0.1666 0.165 0.066) 0.066)
+    assert
+        "a negative or non-finite size compares as zero"
+        ( entrySizeForFloor True 0.1666 (-0.1) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (0 / 0) 0.066 == 0
+            && entrySizeForFloor True 0.1666 (1 / 0) 0.066 == 0
+            && entrySizeForFloor False 0.1666 0.165 (-0.1) == 0
+        )
+    assert
+        "the confidence entry scale is 0 at the soft threshold, 1 at the hard one and linear between"
+        ( confidenceEntryScale 0.2 0.6 (Just 0.2) == 0
+            && confidenceEntryScale 0.2 0.6 (Just 0.6) == 1
+            && near (confidenceEntryScale 0.2 0.6 (Just 0.4)) 0.5
+        )
+    assert
+        "no hard threshold or no score leaves the entry unscaled"
+        (confidenceEntryScale 0.2 0 (Just 0.1) == 1 && confidenceEntryScale 0.2 0.6 Nothing == 1)
+
 testSignalGateNonFiniteEvidenceFailsClosed :: IO ()
 testSignalGateNonFiniteEvidenceFailsClosed = do
     let nonFinite = [0 / 0, 1 / 0, negate (1 / 0)]
@@ -8473,6 +8537,73 @@ testPrunedBacktestTombstonePreventsStaleResurrection = do
                 "a newer rediscovery after the tombstone is allowed back in"
                 (mergeWinnerScoreFromPayload rediscoveredMerge == Just 0.2)
 
+-- A tombstone stored under the legacy (unnormalized) identity still drops its combo,
+-- whether or not normalizing the identity changes it; an older tombstone does not.
+testLegacyTombstoneKeysStillDropCombos :: IO ()
+testLegacyTombstoneKeysStillDropCombos = do
+    let normalizedCombo = freshnessComboForTest 0.2 (Just 4000) (Just 4000)
+        unnormalizedCombo =
+            case normalizedCombo of
+                Aeson.Object o ->
+                    Aeson.Object
+                        ( KM.insert
+                            "params"
+                            (Aeson.object ["method" .= ("blend" :: T.Text), "lookback" .= (48 :: Int), "platform" .= ("binance" :: T.Text), "unused" .= Aeson.Null])
+                            o
+                        )
+                other -> other
+        legacyKey combo = maybe "" TE.decodeUtf8 (comboIdentityKey combo)
+        withTombstone droppedAt combo =
+            Aeson.object
+                [ "combos" .= [combo]
+                , "generatedAtMs" .= (5000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey combo, "droppedAtMs" .= (droppedAt :: Int64)]]
+                ]
+        survivors droppedAt combo = topCombosCount (mergeTopCombosPayloads 10 6000 [withTombstone droppedAt combo])
+    assert "the normalized and unnormalized identities differ" (comboIdentityKey normalizedCombo /= comboIdentityKey unnormalizedCombo)
+    assert "a legacy tombstone drops a combo whose identity is already normalized" (survivors 5000 normalizedCombo == 0)
+    assert "a legacy tombstone drops a combo whose identity normalizing changes" (survivors 5000 unnormalizedCombo == 0)
+    assert "an older legacy tombstone keeps the normalized combo" (survivors 3000 normalizedCombo == 1)
+    assert "an older legacy tombstone keeps the unnormalized combo" (survivors 3000 unnormalizedCombo == 1)
+    -- A row with no freshness of its own gets the payload's generatedAtMs as its creation
+    -- stamp when merged; its own payload's tombstone must still drop it.
+    let unstamped = freshnessComboForTest 0.2 Nothing Nothing
+        unstampedPayload =
+            Aeson.object
+                [ "combos" .= [unstamped]
+                , "generatedAtMs" .= (9000 :: Int64)
+                , "source" .= ("tombstoned" :: T.Text)
+                , "droppedComboIdentities" .= [Aeson.object ["identityKey" .= legacyKey unstamped, "droppedAtMs" .= (5000 :: Int64)]]
+                ]
+    assert
+        "a tombstone drops its payload's unstamped row even though the payload is newer"
+        (topCombosCount (mergeTopCombosPayloads 10 10000 [unstampedPayload]) == 0)
+
+-- Identity keys are the pretty-encoded bytes, so 48 and 48.0 are different identities
+-- even though aeson calls the values equal; sharing keys across rows must not merge them.
+testMergeKeepsNumberSpellingsDistinct :: IO ()
+testMergeKeepsNumberSpellingsDistinct = do
+    let withLookback uuid lookback =
+            case freshnessComboForTest 0.2 (Just 4000) (Just 4000) of
+                Aeson.Object o ->
+                    Aeson.Object
+                        ( KM.insert "uuid" (Aeson.String uuid) $
+                            KM.insert "params" (Aeson.object ["method" .= ("blend" :: T.Text), "lookback" .= lookback]) o
+                        )
+                other -> other
+        decimal = fromMaybe (Aeson.Number 0) (Aeson.decode "48.0")
+        payload combos = Aeson.object ["combos" .= combos, "generatedAtMs" .= (5000 :: Int64), "source" .= ("spellings" :: T.Text)]
+        integral = withLookback "11111111-1111-1111-1111-111111111111" (Aeson.Number 48)
+        spelledDecimal = withLookback "22222222-2222-2222-2222-222222222222" decimal
+    assert "the two spellings are equal aeson values" (decimal == Aeson.Number 48)
+    assert "the two spellings have different identity keys" (comboIdentityKey integral /= comboIdentityKey spelledDecimal)
+    assert
+        "a merge keeps both spellings, across one or several replicas"
+        ( topCombosCount (mergeTopCombosPayloads 10 6000 [payload [integral, spelledDecimal]]) == 2
+            && topCombosCount (mergeTopCombosPayloads 10 6000 [payload [integral], payload [spelledDecimal], payload [integral]]) == 2
+        )
+
 mergeWinnerScoreFromPayload :: Aeson.Value -> Maybe Double
 mergeWinnerScoreFromPayload payload =
     case payload of
@@ -9957,6 +10088,15 @@ testWfSharpeTrialsHaircutProperties = do
     let eps = 1e-9
         near a b = abs (a - b) < eps
     assert "haircut is zero for a single trial" (near (wfSharpeTrialsHaircut 1.0 1 5 0.8) 0)
+    assert
+        "a trial bred from a take-profit-first parent runs stop-first when the sampling probability is 0"
+        ( trialIntrabarFill 0 "take-profit-first" == "stop-first"
+            && trialIntrabarFill 0 "stop-first" == "stop-first"
+            && trialIntrabarFill (-1) "take-profit-first" == "stop-first"
+        )
+    assert
+        "a positive take-profit-first probability keeps the inherited fill rule"
+        (trialIntrabarFill 0.3 "take-profit-first" == "take-profit-first" && trialIntrabarFill 0.3 "stop-first" == "stop-first")
     assert "haircut is zero when disabled (scale 0)" (near (wfSharpeTrialsHaircut 0 300 5 0.8) 0)
     assert "haircut is zero without fold dispersion" (near (wfSharpeTrialsHaircut 1.0 300 5 0) 0)
     assert "haircut is never negative" (wfSharpeTrialsHaircut 1.0 300 5 0.8 >= 0)
@@ -10507,6 +10647,102 @@ testReduceOnlyPartialTakeProfitTerminalCancelScenario = do
     assert
         "the canonical halt path still flattens the remaining long after a terminal partial take-profit"
         (lrhaExitReason halt == Just ExitMaxDrawdown && lrhaDesiredPosition halt == 0 && lrhaOrderDirection halt == Just (-1))
+
+testRiskHaltSurvivesRestart :: IO ()
+testRiskHaltSurvivesRestart = do
+    let context =
+            TradeMemorySnapshotContext
+                { tmscSymbol = "BTCUSDT"
+                , tmscInterval = "6h"
+                , tmscMarket = "futures"
+                , tmscMethod = "ta_best"
+                , tmscTradeLimit = 10
+                }
+        dayMs = 86400000 :: Int64
+        haltedAt = 20000 * dayMs + 1000
+        status :: String -> String -> Aeson.Value
+        status sym reason =
+            Aeson.object
+                [ "symbol" .= sym
+                , "interval" .= ("6h" :: String)
+                , "market" .= ("futures" :: String)
+                , "method" .= ("ta_best" :: String)
+                , "haltReason" .= reason
+                , "haltedAtMs" .= haltedAt
+                ]
+        restore now reason = restoreRiskHaltFromStatus context now (status "BTCUSDT" reason)
+        otherStrategy = context{tmscMethod = "ta_regime_switch", tmscInterval = "1d"}
+    assert
+        "a drawdown halt survives a restart however much later it happens"
+        (restore (haltedAt + 400 * dayMs) "MAX_DRAWDOWN" == Just ("MAX_DRAWDOWN", haltedAt))
+    assert
+        "a daily-loss halt survives a restart within its UTC day and expires the next day"
+        (restore (haltedAt + 3600000) "MAX_DAILY_LOSS" == Just ("MAX_DAILY_LOSS", haltedAt) && isNothing (restore (haltedAt + dayMs) "MAX_DAILY_LOSS"))
+    assert
+        "a loss halt survives adopting a different method or interval for the same symbol and market"
+        (restoreRiskHaltFromStatus otherStrategy (haltedAt + 1) (status "BTCUSDT" "MAX_DRAWDOWN") == Just ("MAX_DRAWDOWN", haltedAt))
+    assert
+        "a weekly-loss halt expires when its seven-day bucket ends"
+        (isNothing (restore (haltedAt + 8 * dayMs) "MAX_WEEKLY_LOSS"))
+    assert
+        "order-error halts, future-dated halts and other bots' snapshots are not restored"
+        ( isNothing (restore (haltedAt + 1) "MAX_ORDER_ERRORS")
+            && isNothing (restore (haltedAt - 1) "MAX_DRAWDOWN")
+            && isNothing (restoreRiskHaltFromStatus context (haltedAt + 1) (status "ETHUSDT" "MAX_DRAWDOWN"))
+        )
+
+testMinExpectancyArmsAfterWarmup :: IO ()
+testMinExpectancyArmsAfterWarmup = do
+    assert
+        "a minimum-expectancy limit is withheld until the trade history can evaluate it"
+        (isNothing (armedMinExpectancy (Just 0.001) Nothing))
+    assert
+        "a minimum-expectancy limit is in force once expectancy is evaluable"
+        (armedMinExpectancy (Just 0.001) (Just (-0.002)) == Just 0.001 && isNothing (armedMinExpectancy Nothing (Just 0.1)))
+
+testExchangeCloseBooksStopLoss :: IO ()
+testExchangeCloseBooksStopLoss = do
+    let near a b = abs (a - b) < 1e-9
+        book sl tp dir = exchangeCloseBooking sl tp dir 100 100 0.5 0.001 1
+        longStop = book (Just 0.02) (Just 0.04) 1 100 101 97 99
+        longBoth = book (Just 0.02) (Just 0.04) 1 100 105 97 99
+        longTarget = book (Just 0.02) (Just 0.04) 1 100 105 99 104.5
+        shortStop = book (Just 0.02) (Just 0.04) (-1) 100 103 99 101
+        longGap = book (Just 0.02) (Just 0.04) 1 96 97 95 96.5
+        shortGap = book (Just 0.02) (Just 0.04) (-1) 104 105 103 104
+        noLevels = book Nothing Nothing 1 100 101 97 98
+        badBar = exchangeCloseBooking (Just 0.02) Nothing 1 100 100 0.5 0.001 1 (0 / 0) (0 / 0) (0 / 0) (0 / 0)
+    assert
+        "an exchange-side stop books the stop level and one side of costs"
+        ( ecbExitReason longStop == ExitStopLoss
+            && near (ecbExitPrice longStop) 98
+            && near (ecbExitEquity longStop) (0.99 * 0.999)
+            && near (ecbFeeCost longStop) (0.99 * 0.001)
+        )
+    assert
+        "a candle that touched both levels books the stop"
+        (ecbExitReason longBoth == ExitStopLoss)
+    assert
+        "an exchange-side target books the target level"
+        (ecbExitReason longTarget == ExitTakeProfit && near (ecbExitPrice longTarget) 104)
+    assert
+        "a short stop books the level above entry as a loss"
+        (ecbExitReason shortStop == ExitStopLoss && near (ecbExitPrice shortStop) 102 && ecbExitEquity shortStop < 1)
+    assert
+        "a candle that opens beyond the stop books the open, not the level"
+        (near (ecbExitPrice longGap) 96 && near (ecbExitPrice shortGap) 104 && ecbExitReason longGap == ExitStopLoss)
+    assert
+        "definitive venue rejections are told apart from ambiguous failures"
+        ( orderRejectionDefinitive "futures/order(limit) HTTP 400: Binance code -2019: Margin is insufficient."
+            && not (orderRejectionDefinitive "futures/order(limit) HTTP 503: Binance code -1007: Timeout waiting for response from backend server.")
+            && not (orderRejectionDefinitive "HttpExceptionRequest ResponseTimeout")
+        )
+    assert
+        "without a configured level the candle close is booked"
+        (ecbExitReason noLevels == ExitOther "EXCHANGE_RECONCILE" && near (ecbExitPrice noLevels) 98 && near (ecbExitEquity noLevels) (0.99 * 0.999))
+    assert
+        "a non-finite candle falls back to the last marked price and still pays costs"
+        (near (ecbExitPrice badBar) 100 && near (ecbExitEquity badBar) 0.999)
 
 testSnapshotRestartRestoresMemoryWithoutExposureScenario :: IO ()
 testSnapshotRestartRestoresMemoryWithoutExposureScenario = do
@@ -11183,6 +11419,241 @@ testDecisionParitySharedGatePrecedence = do
         "backtest consumes the shared volatility gate and blocks the same entry"
         (all ((<= 1e-9) . abs) (brPositions volatilityBlocked))
 
+{- | The backtest engine applies the directionality gate the live signal applies.
+Each fixture has a single forecast, at bar 5, so the only possible entry is
+there, and the four returns before it decide the gate. With the gate off every
+fixture enters. With it on, the engine enters exactly where
+'signalDirectionalitySnapshotWithConfig', the function the live signal calls
+(here without regime probabilities, as for a method with no Kalman context),
+reports no veto.
+-}
+testBacktestAppliesLiveDirectionalityGate :: IO ()
+testBacktestAppliesLiveDirectionalityGate = do
+    let entryBar = 5 :: Int
+        gateCfg = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+        trendUp = pricesFromReturns [0.01, 0.01, 0.01, 0.01, 0.01, 0, 0]
+        chop = pricesFromReturns [0.01, -0.01, 0.01, -0.01, 0.01, 0, 0]
+        weakBandDown = pricesFromReturns [0, -0.02, 0.01, -0.02, 0.01, 0, 0]
+        weakBandUp = pricesFromReturns [0, 0.02, -0.01, 0.02, -0.01, 0, 0]
+        forecasts :: Double -> V.Vector Double -> V.Vector Double
+        forecasts move prices =
+            V.imap (\bar price -> if bar == entryBar then price * (1 + move) else price) (V.init prices)
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecPositioning = LongShort
+                , ecSignalGateConfig = gateCfg
+                }
+        run :: Maybe Double -> Double -> V.Vector Double -> BacktestResult
+        run mHysteresis move prices =
+            let predictions = forecasts move prices
+             in simulateEnsemble
+                    baseCfg{ecDirectionalityGateHysteresis = mHysteresis}
+                    1
+                    prices
+                    prices
+                    prices
+                    predictions
+                    predictions
+                    (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+        liveReason :: Double -> Int -> V.Vector Double -> Maybe String
+        liveReason hysteresis dir prices =
+            signalDirectionalitySnapshotWithConfig gateCfg hysteresis Nothing prices entryBar (Just dir) >>= dsReason
+        long = 0.03 :: Double
+        short = -0.03 :: Double
+        fixtures :: [(String, V.Vector Double, Double, Int, Maybe String)]
+        fixtures =
+            [ ("a steady trend", trendUp, long, 1, Nothing)
+            , ("a choppy window", chop, long, 1, Just "NON_DIRECTIONAL_CHOP")
+            , ("a weak band moving against a long", weakBandDown, long, 1, Just "NON_DIRECTIONAL_WEAK_BAND")
+            , ("a weak band moving with a long", weakBandUp, long, 1, Nothing)
+            , ("a weak band moving with a short", weakBandDown, short, -1, Nothing)
+            , ("a weak band moving against a short", weakBandUp, short, -1, Just "NON_DIRECTIONAL_WEAK_BAND")
+            ]
+    forM_ fixtures $ \(label, prices, move, dir, expectedReason) -> do
+        assert
+            ("without the gate the backtest enters on " ++ label)
+            (entered (run Nothing move prices))
+        assert
+            ("the live directionality gate gives the expected verdict on " ++ label)
+            (liveReason 0 dir prices == expectedReason)
+        assert
+            ("with the gate the backtest enters on " ++ label ++ " exactly when the live gate allows it")
+            (entered (run (Just 0) move prices) == isNothing expectedReason)
+    assert
+        "a non-finite hysteresis is malformed gate evidence for the live signal"
+        (liveReason (0 / 0) 1 trendUp == Just "NON_DIRECTIONAL_MALFORMED")
+    assert
+        "the backtest fails closed on the same malformed evidence"
+        (not (entered (run (Just (0 / 0)) long trendUp)))
+
+{- | The engine's entry-edge headroom check reads the combo's multiple, as the
+live signal's does. A 1.3 % forecast against a 1 % open threshold is 1.3x
+headroom: rejected at the default 1.5x, admitted by a combo that sets 1.2x.
+-}
+testBacktestHeadroomReadsConfiguredMultiple :: IO ()
+testBacktestHeadroomReadsConfiguredMultiple = do
+    let prices = V.fromList [100 :: Double, 100, 100, 100, 100]
+        predictions = V.imap (\bar price -> if bar == (2 :: Int) then price * 1.013 else price) (V.init prices)
+        cfgWith multiple =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.01
+                , ecCloseThreshold = 0.005
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = defaultSignalGateConfig{sgcEntryEdgeHeadroomMultiple = multiple}
+                }
+        run :: Double -> BacktestResult
+        run multiple =
+            simulateEnsemble (cfgWith multiple) 1 prices prices prices predictions predictions (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+    assert "the default 1.5x headroom rejects a 1.3x entry edge" (not (entered (run 1.5)))
+    assert "a combo's 1.2x headroom multiple admits the same entry" (entered (run 1.2))
+    assert "a combo's 2x headroom multiple rejects it" (not (entered (run 2)))
+
+{- | A backtest that simulates a slice of a series hands the directionality
+gate the closes before the slice, so the slice's first bars are judged on the
+window the live signal had at those bars. Left alone the window restarts at
+the slice boundary: two rising bars that open a slice read as a clean trend
+when the falling bars before them make the four-bar window choppy, and two
+offsetting bars read as chop when the bars before them make it a trend.
+-}
+testBacktestDirectionalityGateSeesClosesBeforeSlice :: IO ()
+testBacktestDirectionalityGateSeesClosesBeforeSlice = do
+    let entryBar = 6 :: Int
+        sliceStart = 4 :: Int
+        gateCfg = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+        chopBeforeSlice = pricesFromReturns [0, 0, -0.02, -0.02, 0.02, 0.02, 0.02, 0.02]
+        trendBeforeSlice = pricesFromReturns [0.02, 0.02, 0.02, 0.02, 0.01, -0.01, 0.02, 0.02]
+        warmupAt :: V.Vector Double -> Int -> V.Vector Double
+        warmupAt = signalDirectionalityWarmupCloses gateCfg V.empty
+        forecastsAt :: Int -> V.Vector Double -> V.Vector Double
+        forecastsAt bar prices =
+            V.imap (\i price -> if i == bar then price * 1.03 else price) (V.init prices)
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = gateCfg
+                , ecDirectionalityGateHysteresis = Just 0
+                }
+        run :: V.Vector Double -> Int -> V.Vector Double -> BacktestResult
+        run warmup bar prices =
+            let predictions = forecastsAt bar prices
+             in simulateEnsemble
+                    baseCfg{ecDirectionalityWarmupCloses = warmup}
+                    1
+                    prices
+                    prices
+                    prices
+                    predictions
+                    predictions
+                    (Nothing :: Maybe (V.Vector StepMeta))
+        entered :: BacktestResult -> Bool
+        entered result = any ((> 1e-9) . abs) (brPositions result)
+        verdictAt :: V.Vector Double -> Int -> Int -> Maybe DirectionalitySnapshot
+        verdictAt prices bar dir =
+            signalDirectionalitySnapshotWithConfig gateCfg 0 Nothing prices bar (Just dir)
+        fixtures :: [(String, V.Vector Double, Bool)]
+        fixtures =
+            [ ("falling bars before a slice that opens with two rising bars", chopBeforeSlice, False)
+            , ("a trend before a slice that opens with two offsetting bars", trendBeforeSlice, True)
+            ]
+    forM_ fixtures $ \(label, prices, liveAllows) -> do
+        let lastBar = V.length prices - 1
+            sliceCloses = V.drop sliceStart prices
+            sliceBar = entryBar - sliceStart
+        assert
+            ("the live gate's verdict on " ++ label)
+            (isNothing (verdictAt prices entryBar 1 >>= dsReason) == liveAllows)
+        assert
+            ("the whole series enters exactly when the live gate allows it on " ++ label)
+            (entered (run V.empty entryBar prices) == liveAllows)
+        assert
+            ("a slice with the closes before it decides like the whole series on " ++ label)
+            (entered (run (warmupAt prices sliceStart) sliceBar sliceCloses) == liveAllows)
+        assert
+            ("a slice without them restarts the window and decides the other way on " ++ label)
+            (entered (run V.empty sliceBar sliceCloses) /= liveAllows)
+        forM_ [0 .. lastBar] $ \start ->
+            forM_ [0 .. lastBar - start] $ \bar ->
+                forM_ [1, -1] $ \dir ->
+                    assert
+                        ("bar " ++ show bar ++ " of the slice from " ++ show start ++ " reads the full-series window on " ++ label)
+                        ( verdictAt (warmupAt prices start V.++ V.drop start prices) (V.length (warmupAt prices start) + bar) dir
+                            == verdictAt prices (start + bar) dir
+                        )
+        forM_ [0 .. lastBar] $ \outer ->
+            forM_ [0 .. lastBar - outer] $ \inner ->
+                assert
+                    ("a fold " ++ show inner ++ " closes into the slice from " ++ show outer ++ " extends that slice's warm-up on " ++ label)
+                    ( signalDirectionalityWarmupCloses gateCfg (warmupAt prices outer) (V.drop outer prices) inner
+                        == warmupAt prices (outer + inner)
+                    )
+
+{- | The threshold sweep scores each walk-forward fold on a slice of the tune
+window, and each fold keeps the directionality history before it. Here the
+second fold opens with two rising bars after two falling ones: a choppy
+four-bar window the gate rejects, though the fold's own two bars alone would
+read as a trend. The fold must end exactly where a fold with no forecast ends.
+-}
+testSweepFoldsKeepDirectionalityHistory :: IO ()
+testSweepFoldsKeepDirectionalityHistory = do
+    let closes :: [Double]
+        closes = V.toList (pricesFromReturns [0, 0, -0.02, -0.02, 0.02, 0.02, 0.02, 0.02])
+        noForecast :: [Double]
+        noForecast = init closes
+        forecastAtBarSix :: [Double]
+        forecastAtBarSix = zipWith (\bar price -> if bar == (6 :: Int) then price * 1.03 else price) [0 ..] noForecast
+        tuneCfg =
+            (defaultTuneConfig 252)
+                { tcObjective = TuneFinalEquity
+                , tcWalkForwardFolds = 2
+                , tcWalkForwardEmbargoBars = 0
+                , tcMinRoundTrips = 0
+                , tcMaxThresholdCandidates = 0
+                }
+        baseCfg =
+            sampleEnsembleConfig
+                { ecOpenThreshold = 0.005
+                , ecCloseThreshold = 0.002
+                , ecFee = 0
+                , ecVolLookback = 2
+                , ecMaxPositionSize = 1
+                , ecSignalGateConfig = defaultSignalGateConfig{sgcDirectionalityLookbackBars = 4}
+                }
+        foldScores :: Maybe Double -> [Double] -> Either String [Double]
+        foldScores mHysteresis preds =
+            fmap
+                (\(_openThr, _closeThr, _bt, stats) -> tsFoldScores stats)
+                ( sweepThresholdWithHLWith
+                    tuneCfg
+                    MethodBoth
+                    baseCfg{ecDirectionalityGateHysteresis = mHysteresis}
+                    closes
+                    closes
+                    closes
+                    preds
+                    preds
+                    (Nothing :: Maybe [StepMeta])
+                )
+    case (foldScores (Just 0) noForecast, foldScores Nothing forecastAtBarSix, foldScores (Just 0) forecastAtBarSix) of
+        (Right [_, idle], Right [_, ungated], Right [_, gated]) -> do
+            assert "without the gate the second fold takes the entry and gains" (ungated > idle + 1e-6)
+            assert "with the gate the second fold sees the falling bars before it and stays flat" (abs (gated - idle) < 1e-12)
+        other -> assert ("the sweep scores two folds for each run: " ++ show other) False
+
 testSignalDirectionalityLiveSemanticsRegression :: IO ()
 testSignalDirectionalityLiveSemanticsRegression = do
     let chopPrices = pricesFromReturns [0.01, -0.01, 0.01, -0.01, 0.01, -0.01, 0.01, -0.01]
@@ -11798,6 +12269,48 @@ testOptimizerPriorParserCarriesFreshEvidenceRegression = do
             assert "prior parser treats refresh stamps as usable age evidence" (ptCreatedAtMs trial == Just refreshedAt)
             assert "prior parser keeps metrics for edge scoring" (priorTrialEdgeScore (ptMetrics trial) > 0)
         _ -> assert "prior parser reads compact top-combo payloads as trials" False
+
+-- With take-profit-first sampling off every trial runs stop-first, so board rows
+-- scored with the take-profit filling first must not guide the search.
+testOptimizerPriorsSkipTakeProfitFirstRowsRegression :: IO ()
+testOptimizerPriorsSkipTakeProfitFirstRowsRegression = do
+    let row method extra =
+            Aeson.object
+                [ "params"
+                    Aeson..= Aeson.object
+                        ( [ "binanceSymbol" Aeson..= ("ETHUSDT" :: String)
+                          , "interval" Aeson..= ("6h" :: String)
+                          , "method" Aeson..= (method :: String)
+                          ]
+                            ++ extra
+                        )
+                ]
+        filled method fill = row method ["intrabarFill" Aeson..= (fill :: String)]
+        trials =
+            priorTrialsFromValue
+                ( Aeson.object
+                    [ "combos"
+                        Aeson..= [ filled "stop" "stop-first"
+                                 , filled "tp" "take-profit-first"
+                                 , row "legacy" []
+                                 , filled "tp-upper" "TAKE_PROFIT_FIRST"
+                                 , filled "tp-underscore" "take_profit_first"
+                                 , filled "tp-compact" "takeprofitfirst"
+                                 , filled "tp-short" " tp-first "
+                                 ]
+                    ]
+                )
+        methods = map ptMethod
+    assert "prior fixture parses every row" (length trials == 7)
+    assert
+        "with take-profit-first sampling off, priors keep only stop-first rows and rows without an intrabar rule"
+        (methods (priorTrialsForIntrabarRule 0 trials) == [Just "stop", Just "legacy"])
+    assert
+        "a negative take-profit-first probability counts as off for priors"
+        (methods (priorTrialsForIntrabarRule (-1) trials) == [Just "stop", Just "legacy"])
+    assert
+        "with take-profit-first sampling on, priors keep every row"
+        (methods (priorTrialsForIntrabarRule 0.3 trials) == methods trials)
 
 testOptimizerPriorAgeDecayMissingTimestampRegression :: IO ()
 testOptimizerPriorAgeDecayMissingTimestampRegression = do

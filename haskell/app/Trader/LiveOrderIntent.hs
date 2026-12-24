@@ -1,11 +1,15 @@
 module Trader.LiveOrderIntent (
     LiveRiskHaltAction (..),
+    RankedVote (..),
+    rankedExitTarget,
+    leaderboardRankPriority,
     desiredPositionForSignal,
     desiredPositionForSignalWithVolConf,
     liveRiskHaltAction,
     orderDirectionForTransition,
 ) where
 
+import Data.Int (Int64)
 import Data.Maybe (isJust)
 import Trader.Trading (ExitReason, HaltInputs, Positioning (..), specRiskHalt)
 import Trader.VolConfGate (VolConfGateBehavior (..))
@@ -20,6 +24,27 @@ data LiveRiskHaltAction = LiveRiskHaltAction
     , lrhaOrderDirection :: !(Maybe Int)
     }
     deriving (Eq, Show)
+
+-- A missing or invalid published rank sorts behind every published rank.
+leaderboardRankPriority :: Maybe Int -> (Bool, Int)
+leaderboardRankPriority (Just rank) | rank > 0 = (False, rank)
+leaderboardRankPriority _ = (True, 0)
+
+data RankedVote = RankedVote
+    { rvBarClose :: !Int64
+    , rvExpires :: !Int64
+    , rvLongTarget :: !Int
+    , rvShortTarget :: !Int
+    }
+
+-- During a handoff the incumbent can hold or flatten. The elected combo
+-- owns any new entry after the supervisor observes a flat position.
+rankedExitTarget :: Int64 -> Int64 -> Int64 -> Int -> RankedVote -> Maybe Int
+rankedExitTarget electedAt candleEnd now position vote
+    | position == 0 || electedAt > candleEnd || rvBarClose vote > candleEnd || candleEnd >= rvExpires vote || now >= rvExpires vote = Nothing
+    | otherwise =
+        let target = if position > 0 then rvLongTarget vote else rvShortTarget vote
+         in Just (if target == position then position else 0)
 
 normalizeDir :: Maybe Int -> Maybe Int
 normalizeDir mDir =

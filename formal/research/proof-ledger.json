@@ -747,7 +747,9 @@
     "scripts/formal/optimizer_numerics.py",
     "formal/research/optimizer-numerics-contract.md",
     "research-notes/registrations/optimizer-numerics-engineering.json",
-    "formal/research/optimizer-numerics-source.json"
+    "formal/research/optimizer-numerics-source.json",
+    "scripts/formal/verify_ranked_candles.py",
+    "scripts/formal/RankedCandleProbe.hs"
   ],
   "entries": [
     {
@@ -9000,6 +9002,33 @@
       "limitations": "Truthful completed-bar availability including processing lag and caller-aligned funding buckets; native immutable objects and trusted CPython Fraction/dataclass plus checked replay-accounting-v2 primitives; sufficient resources, no hostile reflection or monkeypatching. Source/SMT/model composition is reviewed and conformance-tested, not interpreter/compiler refinement. No authentic historical releases, calibrated fills, learning, OPE or economic claim. Exact new nine-component observation schema differs intentionally from frozen twelve-component observations; no trained artifact compatibility or learner integration. CE-RL-025 remains refuted on frozen code. Properties over all admitted indices are SMT lemmas; replay/oracle cases are tests, not proofs.",
       "counterexample": null,
       "status": "property_tested"
+    },
+    {
+      "requirementId": "F-RL-CANDLE-REWARD-SIGN",
+      "claim": "For finite reported candle outcomes, exact midpoint centering, a positive binary64 clip and a positive loss penalty preserve the signs of distinct extrema through nearest-even conversion. Equal extrema have zero target. Shadow mode cannot satisfy the neural enforcement gate.",
+      "criticality": "high",
+      "formalStatement": "For finite reported candle outcomes, exact midpoint centering, a positive binary64 clip and a positive loss penalty preserve the signs of distinct extrema through nearest-even conversion. Equal extrema have zero target. Shadow mode cannot satisfy the neural enforcement gate.",
+      "assumptions": [
+        "A-FP",
+        "A-SOLVER"
+      ],
+      "tool": "Z3",
+      "toolVersion": "4.15.4",
+      "sourceModel": "scripts/formal/verify_ranked_candles.py",
+      "artifact": "formal/research/results.json",
+      "implementationFiles": [
+        "haskell/app/Trader/NeuralGovernor.hs"
+      ],
+      "testFiles": [
+        "scripts/formal/RankedCandleProbe.hs",
+        "haskell/test/Trader/Test/NeuralGovernorRollout.hs"
+      ],
+      "ciCommand": "bash scripts/verify.sh formal",
+      "result": "Negated target and enforcement properties are UNSAT.",
+      "bounds": "All finite binary64 returns after costs, with positive clip and positive loss penalty. Gate booleans are unrestricted.",
+      "limitations": "Reward equations are manually translated and checked against the source-bound Haskell regression probe. This establishes target signs, not optimizer convergence or trading performance.",
+      "counterexample": null,
+      "status": "smt_verified"
     }
   ],
   "missionObligations": [

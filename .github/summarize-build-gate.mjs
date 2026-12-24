@@ -41,7 +41,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   parsed += 1;
   first = first == null ? atMs : Math.min(first, atMs);
   last = last == null ? atMs : Math.max(last, atMs);
-  if (event.event === "top_combos_build_gate" && ["response", "sync"].includes(event.origin)) {
+  if (event.event === "top_combos_build_gate" && ["response", "response-refresh", "sync"].includes(event.origin)) {
     const entry = gate.get(event.attemptId) ?? { origin: event.origin };
     if (event.phase === "waiting") entry.waitingAtMs = atMs;
     if (event.phase === "acquired") { entry.acquiredAtMs = atMs; entry.waitMs = num(event.waitMs); }
