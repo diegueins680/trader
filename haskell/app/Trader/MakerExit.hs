@@ -12,6 +12,7 @@ module Trader.MakerExit (
     restedExitSkipReason,
     restedExitFallbackNote,
     restedExitFlatMessage,
+    restedExitConfirmedFlatNote,
 ) where
 
 import Data.Char (toUpper)
@@ -59,3 +60,11 @@ restedExitFlatMessage restSent restFilledAll restMessage
     | restSent && restFilledAll = restMessage
     | restSent = restMessage ++ " Remainder already flat: the position closed while the maker exit rested."
     | otherwise = "No order: already flat; the position closed while the maker exit rested (" ++ restedExitSkipReason restMessage ++ ")."
+
+{- | Appended to a resting exit whose market remainder left the position
+confirmed flat. The legs' reported fills can miss a maker fill that landed
+before the final cancel; "already flat" makes the candle path book the whole
+close regardless.
+-}
+restedExitConfirmedFlatNote :: String
+restedExitConfirmedFlatNote = " Position already flat after the exit."

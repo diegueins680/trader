@@ -393,7 +393,7 @@ import Trader.LiveOrderIntent (
     rankedExitTarget,
  )
 import Trader.LstmPersistence (lstmModelKey)
-import Trader.MakerExit (exitMayRestAtMaker, restedExitFallbackNote, restedExitFlatMessage)
+import Trader.MakerExit (exitMayRestAtMaker, restedExitConfirmedFlatNote, restedExitFallbackNote, restedExitFlatMessage)
 import Trader.MarketContext (MarketModel (..), buildMarketModel, marketMeasurementAt)
 import Trader.MarketDataIntegrity (
     MarketSeriesBar (..),
@@ -31500,10 +31500,18 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                         | restingExitWanted
                         , Right q <- normalizeFuturesQty qty
                         , q > 0 = do
-                            rested <- sendPostOnlyEntry mSf sideLabel side q Nothing (Just True)
+                            rested0 <- sendPostOnlyEntry mSf sideLabel side q Nothing (Just True)
                             -- A post-only order whose state stayed unconfirmed may still rest:
                             -- take it off the book before reading what is left to close.
                             _ <- trySync (cancelFuturesOpenOrdersByClientPrefix env sym "trader_mkr_") :: IO (Either SomeException Int)
+                            -- It may also have filled further before that cancel landed, so a sent
+                            -- rest re-reads its final fill evidence.
+                            rested <-
+                                case aorClientOrderId rested0 of
+                                    Just cid | aorSent rested0 -> do
+                                        infoOrErr <- trySync (fetchOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
+                                        pure (either (const rested0) (maybe rested0 (`applyOrderInfo` rested0) . decodeOrderInfo) infoOrErr)
+                                    _ -> pure rested0
                             amountOrErr <- trySync (fetchFuturesPositionAmt env sym) :: IO (Either SomeException Double)
                             cancelProtectionOrders
                             let restFilled = fromMaybe 0 (aorExecutedQty rested)
@@ -31518,7 +31526,14 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                     pure (restedExitWithoutRemainder rested)
                                 else do
                                     out <- closeRemainder sideLabel side stillOpen
-                                    pure (combineRestedExit rested out)
+                                    -- The legs' reported fills can miss a late maker fill; a position
+                                    -- confirmed flat afterwards is booked as a completed close.
+                                    afterOrErr <- trySync (fetchFuturesPositionAmt env sym) :: IO (Either SomeException Double)
+                                    let combined = combineRestedExit rested out
+                                    pure $
+                                        case afterOrErr of
+                                            Right amount | aorSent out && abs amount <= 1e-12 -> combined{aorMessage = aorMessage combined ++ restedExitConfirmedFlatNote}
+                                            _ -> combined
                         | otherwise = cancelProtectionOrders >> closeOrder sideLabel side qty
 
                     -- A partial maker fill can leave less than the venue's minimum notional.

@@ -140,7 +140,7 @@ import Trader.LiveOrderIntent (
     liveRiskHaltAction,
     orderDirectionForTransition,
  )
-import Trader.MakerExit (exitMayRestAtMaker, restedExitFallbackNote, restedExitFlatMessage, restedExitSkipReason)
+import Trader.MakerExit (exitMayRestAtMaker, restedExitConfirmedFlatNote, restedExitFallbackNote, restedExitFlatMessage, restedExitSkipReason)
 import Trader.MarketContext (alignKlineClosesToOpenTimes, fitLinearRange)
 import Trader.MarketDataIntegrity (
     MarketSeriesBar (..),
@@ -13590,6 +13590,7 @@ testMakerExitPolicy = do
     let partialThenFlat = restedExitFlatMessage True False "Maker order partially filled; remainder canceled."
     assert "a partial rest whose remainder closed keeps its maker-partial message" ("Maker order partially filled" `isPrefixOf` partialThenFlat)
     assert "a partial rest whose remainder closed reads as already flat" ("already flat" `isInfixOf` partialThenFlat)
+    assert "a remainder close that left the position flat reads as already flat" ("already flat" `isInfixOf` restedExitConfirmedFlatNote)
     let closedDuringRest = restedExitFlatMessage False False "No order: maker entry timed out unfilled (market fallback disabled)."
     assert "a position closed during the rest names the rest's reason" ("(timed out unfilled)" `isInfixOf` closedDuringRest)
     -- The candle path books an "already flat" answer as a completed close, not an order error.
