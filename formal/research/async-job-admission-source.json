@@ -7,7 +7,7 @@
     "haskell/app/Trader/App/AsyncJobAdmission.hs": "2a37ca08029402e5da998cdc2542813b6b3c392a275cc758345c4ff30a5aef5e",
     "haskell/app/Main.hs": "ec5b26ef7ad962ba22e4fb4a71e844068fe4e6f66811d572f14684840ba8551f",
     "haskell/test/Trader/Test/AsyncJobAdmission.hs": "fdc49dec38a4805b18a993c6b3858e073bcad163d53340fb84b889a8d80c5a48",
-    "haskell/test/TestMain.hs": "178a8297d42ff6925a3e6a51beea3140744fce365a2763213e29b52069a9f740",
+    "haskell/test/TestMain.hs": "72877879d576380aa00b830d2e1d90ac3198b4cef017a3e453e6ddebb677847f",
     "haskell/trader.cabal": "8888df8ad0f4d7a3f49a6eb6eb6c21f8b21f6b2b375e3ec6a359f6962994a2af",
     "formal/research/AsyncJobAdmission.hs": "edc72532790a4089791532462b37897ec83172b7b8220020d3a5df6d6bdb819c",
     "formal/research/fixtures/async-job-before.hs": "0b0f227a943c38219ca1d2c6d76a1525a66223706a52a1cdad9751f1388e7e6d",

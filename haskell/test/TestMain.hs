@@ -13587,7 +13587,10 @@ testMakerExitPolicy = do
     assert "fallback note names the rest's reason" (note == " (maker exit would cross the book; market fallback)")
     assert "fallback note matches the market-fallback execution path" ("(maker " `isInfixOf` note && "; market fallback)" `isInfixOf` note)
     assert "a filled rest keeps its maker message" (restedExitFlatMessage True "Maker order filled." == "Maker order filled.")
-    assert "a position closed during the rest is reported as no order" ("No order: the position closed while the maker exit rested (timed out unfilled)" `isPrefixOf` restedExitFlatMessage False "No order: maker entry timed out unfilled (market fallback disabled).")
+    let closedDuringRest = restedExitFlatMessage False "No order: maker entry timed out unfilled (market fallback disabled)."
+    assert "a position closed during the rest names the rest's reason" ("(timed out unfilled)" `isInfixOf` closedDuringRest)
+    -- The candle path books an "already flat" answer as a completed close, not an order error.
+    assert "a position closed during the rest reads as already flat" ("already flat" `isInfixOf` closedDuringRest)
     -- The flag is off unless asked for.
     assert "maker exits default off" (either (const False) (not . argExecutionMakerExits) (parseCliArgs []))
     assert "--execution-maker-exits turns maker exits on" (either (const False) argExecutionMakerExits (parseCliArgs ["--execution-maker-exits"]))

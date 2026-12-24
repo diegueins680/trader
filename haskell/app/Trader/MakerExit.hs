@@ -47,9 +47,12 @@ restedExitFallbackNote restMessage = " (maker exit " ++ restedExitSkipReason res
 
 {- | The message of a resting exit that left nothing to close at market: the
 rest filled, or the position was closed by the exchange (a protection order)
-while it rested.
+while it rested. The second case says "already flat", which the bot's candle
+path books as a completed close (as it does any order answering "already
+flat"), so the bot publishes flat at once and the successful protective close
+never counts as an order error.
 -}
 restedExitFlatMessage :: Bool -> String -> String
 restedExitFlatMessage restSent restMessage
     | restSent = restMessage
-    | otherwise = "No order: the position closed while the maker exit rested (" ++ restedExitSkipReason restMessage ++ "); nothing left to close."
+    | otherwise = "No order: already flat; the position closed while the maker exit rested (" ++ restedExitSkipReason restMessage ++ ")."
