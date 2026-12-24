@@ -432,7 +432,7 @@
     "formal/research/order-number-source.json": "947e11969a45308b737d85ce8b9b7307388682ad67ce191c6d291ac131703579",
     "formal/research/order-number-counterexamples.json": "23112a613e3871ce772a23e4d925d6d77bbaf6d37a8c94296aeb58092151bfca",
     "research-notes/registrations/order-number-engineering.json": "8a1c614f140de183d5f41ed841e0b4a9a20251a7fe60de7b4d507bf33da810f5",
-    "formal/specifications.json": "542c00be2bd472988f7be11a1c39f36e4cd2a6c2e9484f70b45f0746ddfea0fb",
+    "formal/specifications.json": "fcede18cd5f7fd4b62b33404258ecfb01ffe6206193b5a157f0b459b6dc26ece",
     "formal/research/order-wire-contract.md": "794cf91c9cb4ec88e6a552c7a36c0e8fbebc545069162281f4192f764a2f63ac",
     "formal/research/order-wire-counterexamples.json": "cbb47e0115de1535b4d390973e7d8e77da05e434cde93821d40917542ee70b3d",
     "research-notes/registrations/order-wire-engineering.json": "a915f498c2e0886a21ce012c895e0158c625dc94ab019d8248eba99d7993ea2e",
@@ -641,10 +641,11 @@
     "haskell/research/portfolio-risk-v1.cabal": "7efa057572fdbf68ebe0b0567ca5e012a7b1768e24f894e4ccf264c5957023d6",
     "haskell/research/cabal.project": "1414c3508d5c4ae71cd5c5507e98a058d63a01dcf4ae029741b62abab9183e0f",
     "scripts/research/portfolio_risk_proof_v1.py": "dc75fd36b0204650bdcb06662c74e765c87e0f12860427524ff72e43fef031cf",
-    "formal/research/portfolio-risk-v1-contract.md": "ec6e628a7ee2d15c9745b66244210524cb3f8cdf95161883ef0347d300aae5ac",
-    "research-notes/portfolio-risk-v1-2026-11-30/README.md": "3d4c07aed72d6f0d9f3f1c0a9ed08102fbbcd932e73054dce92ee12d0a1b9ccc",
+    "formal/research/portfolio-risk-v1-contract.md": "5fe3bd8b87514ae54b33715a25996ee40a8176bd70110abdb8685c9345e66fe7",
+    "research-notes/portfolio-risk-v1-2026-11-30/README.md": "a50007289a8a0f5cf4176b9a22dcab11cb99507df56a2e10e84261bc3cefadc2",
     "scripts/research/portfolio_risk_capture_v1.py": "ff4986f8cbb7e0f4b294482256bb0a8ced5a630b7eba19026bbca15ab2c6e435",
-    "research-notes/registrations/portfolio-risk-v1.json": "8e19c2e3362eaa92768cb5a6414d77ee4c6f1264fa45c6dfd10866da147dd49c"
+    "research-notes/registrations/portfolio-risk-v1.json": "8e19c2e3362eaa92768cb5a6414d77ee4c6f1264fa45c6dfd10866da147dd49c",
+    "scripts/research/portfolio_risk_replay_v1.py": "3b72fa1cbdb165cc97ce0ad26d745da59e2ca25cdab536dd60dc8c7284e7f5f2"
   },
   "numpy": "2.3.5",
   "cabalParserLibrary": "3.8.1.0",

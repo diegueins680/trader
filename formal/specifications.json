@@ -5613,6 +5613,7 @@
         "haskell/research/portfolio-risk-v1.cabal",
         "haskell/research/cabal.project",
         "scripts/research/portfolio_risk_proof_v1.py",
+        "scripts/research/portfolio_risk_replay_v1.py",
         "research-notes/registrations/portfolio-risk-v1.json",
         "haskell/test/PortfolioRiskMain.hs",
         "haskell/test/PortfolioRiskFixture.hs"
@@ -5669,6 +5670,11 @@
           "level": "bounded-exhaustive",
           "path": "scripts/research/portfolio_risk_proof_v1.py",
           "contains": "range(1001)"
+        },
+        {
+          "level": "regression",
+          "path": "scripts/research/portfolio_risk_replay_v1.py",
+          "contains": "decision scales differ from committed exact grid result"
         }
       ]
     }

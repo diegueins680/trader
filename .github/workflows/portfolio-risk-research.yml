@@ -7,6 +7,8 @@ on:
       - 'haskell/test/PortfolioRisk*.hs'
       - 'haskell/app/Trader/PortfolioSelection.hs'
       - 'scripts/research/portfolio_risk_*'
+      - 'test/portfolio_risk_v1_test.py'
+      - 'research-notes/portfolio-risk-v1-2026-11-30/**'
       - 'scripts/formal/requirements.txt'
       - 'research-notes/registrations/portfolio-risk-v1.json'
       - 'formal/research/portfolio-risk-v1-contract.md'
@@ -37,6 +39,8 @@ jobs:
         run: python3 scripts/research/portfolio_risk_proof_v1.py
       - name: Check prospective collector syntax
         run: python3 -m py_compile scripts/research/portfolio_risk_capture_v1.py
+      - name: Reproduce committed historical scales and development report
+        run: python3 scripts/research/portfolio_risk_replay_v1.py
       - name: Build isolated research executable
         working-directory: haskell/research
         run: |
@@ -45,3 +49,9 @@ jobs:
       - name: Run isolated regression and historical oracle suite
         working-directory: haskell/research
         run: cabal test portfolio-risk-v1-tests --test-show-details=direct
+      - name: Rehearse the collector offline against the built executable
+        run: |
+          PORTFOLIO_RISK_V1_BINARY="$(cd haskell/research && cabal list-bin exe:portfolio-risk-v1)"
+          test -x "$PORTFOLIO_RISK_V1_BINARY"
+          export PORTFOLIO_RISK_V1_BINARY
+          python3 test/portfolio_risk_v1_test.py
