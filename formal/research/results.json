@@ -385,11 +385,11 @@
     "helperSha256": "1ae24956613e289ac1436d7f489bded541d72f6bd56b44681dafab84d85bddbb",
     "source": {
       "forwardingSites": 5,
-      "modules": 132,
+      "modules": 133,
       "scope": "every Haskell module under haskell/app: no exception-capturing combinator is imported outside Trader.App.AsyncSafe and the async-filtering BacktestGate; the compiler rejects any other capture",
       "sites": {
         "catchSync": 4,
-        "trySync": 218
+        "trySync": 220
       },
       "status": "exhaustively_checked"
     }
@@ -679,8 +679,8 @@
       "scope": "ordinary admitted Network/base arrays; trusted primitive effects; no OS sandbox"
     },
     "graph": {
-      "localEdges": 340,
-      "moduleFiles": 132,
+      "localEdges": 341,
+      "moduleFiles": 133,
       "requirement": "F-RL-COMPONENT-ISOLATION",
       "roots": {
         "analyze-close-timing": {
@@ -767,7 +767,7 @@
           "states": 2
         },
         "trader-hs": {
-          "edges": 298,
+          "edges": 299,
           "maxShortestDepth": 3,
           "reachableFiles": [
             "haskell/app/Main.hs",
@@ -818,6 +818,7 @@
             "haskell/app/Trader/LiveOrderIntent.hs",
             "haskell/app/Trader/LstmDefaults.hs",
             "haskell/app/Trader/LstmPersistence.hs",
+            "haskell/app/Trader/MakerExit.hs",
             "haskell/app/Trader/MarketContext.hs",
             "haskell/app/Trader/MarketDataIntegrity.hs",
             "haskell/app/Trader/MarketGovernor.hs",
@@ -880,7 +881,7 @@
             "haskell/app/Trader/Trading.hs",
             "haskell/app/Trader/VolConfGate.hs"
           ],
-          "states": 109
+          "states": 110
         }
       },
       "search": "reachable_fixed_point"
@@ -992,6 +993,7 @@
       "haskell/app/Trader/LiveOrderIntent.hs": "9cb19958268c700aa2cd9ed63e3dea393baceaa36c8443feb324ac492c34ba5e",
       "haskell/app/Trader/LstmDefaults.hs": "c0fb3d5f743536ddcb6976f043947cd7c9b5359f0965e967c9b0bb75430430f9",
       "haskell/app/Trader/LstmPersistence.hs": "b700747ad8dad042358b384babaa8906790572e77799cf4d2af52cd596a6f90a",
+      "haskell/app/Trader/MakerExit.hs": "c4e0ebad6a1d42495210809c5bf28f27ea9561c693d41c8f75604a6c873fbc7d",
       "haskell/app/Trader/MarketContext.hs": "a71354bd34f133ab7ba8fc6e3395712975c15c769fabcc14498d57af3ef2b7d1",
       "haskell/app/Trader/MarketDataIntegrity.hs": "85680d54878e6f96c89ef3b39c8d9c4455362c16651b974cf4ff8d89fa1569d2",
       "haskell/app/Trader/MarketGovernor.hs": "6bd03c3255368413803ce3979330a815126f84529b9fcdba283141999c856554",
@@ -4699,6 +4701,7 @@
     "haskell/app/Trader/LiveOrderIntent.hs": "9cb19958268c700aa2cd9ed63e3dea393baceaa36c8443feb324ac492c34ba5e",
     "haskell/app/Trader/LstmDefaults.hs": "c0fb3d5f743536ddcb6976f043947cd7c9b5359f0965e967c9b0bb75430430f9",
     "haskell/app/Trader/LstmPersistence.hs": "b700747ad8dad042358b384babaa8906790572e77799cf4d2af52cd596a6f90a",
+    "haskell/app/Trader/MakerExit.hs": "c4e0ebad6a1d42495210809c5bf28f27ea9561c693d41c8f75604a6c873fbc7d",
     "haskell/app/Trader/MarketContext.hs": "a71354bd34f133ab7ba8fc6e3395712975c15c769fabcc14498d57af3ef2b7d1",
     "haskell/app/Trader/MarketDataIntegrity.hs": "85680d54878e6f96c89ef3b39c8d9c4455362c16651b974cf4ff8d89fa1569d2",
     "haskell/app/Trader/MarketGovernor.hs": "6bd03c3255368413803ce3979330a815126f84529b9fcdba283141999c856554",
