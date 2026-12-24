@@ -45,14 +45,17 @@ keeps the order's execution path reported as @market-fallback@.
 restedExitFallbackNote :: String -> String
 restedExitFallbackNote restMessage = " (maker exit " ++ restedExitSkipReason restMessage ++ "; market fallback)"
 
-{- | The message of a resting exit that left nothing to close at market: the
-rest filled, or the position was closed by the exchange (a protection order)
-while it rested. The second case says "already flat", which the bot's candle
-path books as a completed close (as it does any order answering "already
-flat"), so the bot publishes flat at once and the successful protective close
-never counts as an order error.
+{- | The message of a resting exit that left nothing to close at market,
+given whether the rest's order was sent, whether it filled the whole close,
+and its message. Either the rest filled, or the exchange (a protection order)
+closed what it left while it rested. That second case says "already flat",
+which the bot's candle path books as a completed close (as it does any order
+answering "already flat"), so the bot publishes flat at once, a partial maker
+fill keeps its fill evidence, and the successful protective close never
+counts as an order error.
 -}
-restedExitFlatMessage :: Bool -> String -> String
-restedExitFlatMessage restSent restMessage
-    | restSent = restMessage
+restedExitFlatMessage :: Bool -> Bool -> String -> String
+restedExitFlatMessage restSent restFilledAll restMessage
+    | restSent && restFilledAll = restMessage
+    | restSent = restMessage ++ " Remainder already flat: the position closed while the maker exit rested."
     | otherwise = "No order: already flat; the position closed while the maker exit rested (" ++ restedExitSkipReason restMessage ++ ")."

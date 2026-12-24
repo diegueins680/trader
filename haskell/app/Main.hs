@@ -1860,7 +1860,12 @@ apiOrderExecutionPath order
 -- | A resting exit that left nothing to close at market (see 'restedExitFlatMessage').
 restedExitWithoutRemainder :: ApiOrderResult -> ApiOrderResult
 restedExitWithoutRemainder rested =
-    rested{aorMessage = restedExitFlatMessage (aorSent rested) (aorMessage rested)}
+    rested{aorMessage = restedExitFlatMessage (aorSent rested) filledAll (aorMessage rested)}
+  where
+    filledAll =
+        case (aorQuantity rested, aorExecutedQty rested) of
+            (Just requested, Just filled) -> filled >= requested - 1e-12
+            _ -> False
 
 {- | A resting exit whose remainder closed at market, as one order: the legs'
 filled quantities and quote amounts are summed, so the fill price is their

@@ -13586,8 +13586,11 @@ testMakerExitPolicy = do
     let note = restedExitFallbackNote "No order: maker entry would cross the book (market fallback disabled)."
     assert "fallback note names the rest's reason" (note == " (maker exit would cross the book; market fallback)")
     assert "fallback note matches the market-fallback execution path" ("(maker " `isInfixOf` note && "; market fallback)" `isInfixOf` note)
-    assert "a filled rest keeps its maker message" (restedExitFlatMessage True "Maker order filled." == "Maker order filled.")
-    let closedDuringRest = restedExitFlatMessage False "No order: maker entry timed out unfilled (market fallback disabled)."
+    assert "a filled rest keeps its maker message" (restedExitFlatMessage True True "Maker order filled." == "Maker order filled.")
+    let partialThenFlat = restedExitFlatMessage True False "Maker order partially filled; remainder canceled."
+    assert "a partial rest whose remainder closed keeps its maker-partial message" ("Maker order partially filled" `isPrefixOf` partialThenFlat)
+    assert "a partial rest whose remainder closed reads as already flat" ("already flat" `isInfixOf` partialThenFlat)
+    let closedDuringRest = restedExitFlatMessage False False "No order: maker entry timed out unfilled (market fallback disabled)."
     assert "a position closed during the rest names the rest's reason" ("(timed out unfilled)" `isInfixOf` closedDuringRest)
     -- The candle path books an "already flat" answer as a completed close, not an order error.
     assert "a position closed during the rest reads as already flat" ("already flat" `isInfixOf` closedDuringRest)
