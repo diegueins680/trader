@@ -52,6 +52,7 @@ import {
   uniqueStrings,
   writeJsonFileAtomic,
 } from "../scripts/autoloop-lib.mjs";
+import { describeDiskReserveShortage } from "../scripts/autoloop-disk-reserve.mjs";
 
 function extractAutoloopPhases(script) {
   return Array.from(script.matchAll(/phase:\s*"([^"]+)"/g), (match) => match[1]);
@@ -1418,6 +1419,26 @@ test("logical-correctness loop starts with a backend trading algorithm audit", a
   assert.match(script, /Start with the backend trading algorithm: signal gates, predictors, optimizer behavior, position\/risk management, market-state inference, backtest\/live parity, and cost\/risk accounting\./);
   assert.match(script, /Implement fixes for all of the trading-algorithm logic\/correctness issues listed below\./);
   assert.match(script, /Keep the implementation centered on backend Haskell trading correctness unless the finding explicitly proves another file is required\./);
+});
+
+test("the forever runner waits for disk space instead of starting a cycle on a nearly full volume", async () => {
+  const mb = 1024 * 1024;
+  assert.equal(
+    describeDiskReserveShortage({ availableBytes: 500 * mb, minFreeMb: 3072 }),
+    "only 500 MB of disk space is free (minimum 3072 MB); free space before more bounded cycles run",
+  );
+  // Enough room, exactly the reserve, a disabled reserve and an unreadable volume do not block.
+  assert.equal(describeDiskReserveShortage({ availableBytes: 4096 * mb, minFreeMb: 3072 }), null);
+  assert.equal(describeDiskReserveShortage({ availableBytes: 3072 * mb, minFreeMb: 3072 }), null);
+  assert.equal(describeDiskReserveShortage({ availableBytes: 0, minFreeMb: 0 }), null);
+  assert.equal(describeDiskReserveShortage({ availableBytes: Number.NaN, minFreeMb: 3072 }), null);
+  assert.equal(describeDiskReserveShortage({ availableBytes: 0, minFreeMb: "not a number" }), null);
+
+  const script = await fs.readFile(new URL("../scripts/autoloop-forever.mjs", import.meta.url), "utf8");
+  assert.match(script, /const volume = await fs\.statfs\(ROOT\);/);
+  assert.match(script, /minFreeMb: process\.env\.AUTOLOOP_MIN_FREE_MB \?\? 3072,/);
+  // The reserve is checked before a backend is chosen or the worktree is touched.
+  assert.ok(script.indexOf("describeDiskReserveShortage({") < script.indexOf('const requestedBackend = String(process.env.AUTOLOOP_BACKEND'));
 });
 
 test("autoloop forever script auto-snapshots recoverable dirty cycles before blocking", async () => {
