@@ -1896,7 +1896,7 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(hetznerTrading, /^TRADER_BOT_DISABLED_SYMBOLS=MATICUSDT$/m);
   assert.match(
     hetznerTrading,
-    /^TRADER_BOT_SYMBOLS=UNIUSDT,ARBUSDT,NEARUSDT,BCHUSDT,DOTUSDT,ETCUSDT$/m,
+    /^TRADER_BOT_SYMBOLS=UNIUSDT,ARBUSDT,NEARUSDT,BCHUSDT,ETCUSDT$/m,
   );
   assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS=10$/m);
   assert.match(hetznerTrading, /^TRADER_BOT_TOP_COMBO_BOTS_STARTUP=10$/m);
@@ -1914,7 +1914,7 @@ test("trading auto-start prioritizes recoverable positions without pinning later
   assert.match(main, /maxGrossExposure = tightenExposureLimit \(argMaxGrossExposure base\)/);
   assert.match(
     hetznerTrading,
-    /^TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS=[0-9a-f-]{36}(?:,[0-9a-f-]{36}){5}$/m,
+    /^TRADER_TOP_COMBO_DEPLOYABLE_OVERRIDE_UUIDS=[0-9a-f-]{36}(?:,[0-9a-f-]{36}){4}$/m,
   );
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_MAX_BOT_WEIGHT=0\.01/);
   assert.match(hetznerTrading, /TRADER_PORTFOLIO_SELECTOR_MAX_GROSS_WEIGHT=0\.05/);
