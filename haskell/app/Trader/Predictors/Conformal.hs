@@ -31,29 +31,33 @@ data AdaptiveConformalState = AdaptiveConformalState
     deriving (Eq, Show)
 
 fitConformal :: Double -> [Double] -> ConformalModel
-fitConformal alpha absResiduals =
-    let alpha' = clampAlpha alpha
-     in case admissibleResiduals absResiduals of
-            Nothing -> unavailableConformal alpha'
+fitConformal alpha absResiduals
+    | not (isAdmissibleAlpha alpha) = unavailableConformal alpha
+    | otherwise =
+        case admissibleResiduals absResiduals of
+            Nothing -> unavailableConformal alpha
             Just cleaned ->
-                let q = conformalRadius alpha' cleaned
+                let q = conformalRadius alpha cleaned
                     recent = recentResiduals cleaned
-                    qRecent = conformalRadius alpha' recent
+                    qRecent = conformalRadius alpha recent
                  in ConformalModel
-                        { cmAlpha = alpha'
+                        { cmAlpha = alpha
                         , cmRadius = max q qRecent
                         , cmCount = length cleaned
                         , cmRecentRadius = qRecent
                         , cmRecentCount = length recent
                         }
 
-clampAlpha :: Double -> Double
-clampAlpha a = min 0.999999 (max 1e-6 a)
 
 predictInterval :: ConformalModel -> Double -> (Double, Double, Maybe Double)
 predictInterval cm mu =
     let radius = cmRadius cm
-     in if cmCount cm <= 0 || not (isFinite mu) || not (isAdmissibleResidual radius)
+          in if
+            not (isAdmissibleAlpha (cmAlpha cm))
+                || cmCount cm <= 0
+                || not (isFinite mu)
+                || not (isAdmissibleResidual radius)
+
             then unavailableInterval
             else
                 let lo = mu - radius
@@ -127,7 +131,20 @@ admissibleResiduals xs
 isAdmissibleResidual :: Double -> Bool
 isAdmissibleResidual v = isFinite v && v >= 0
 
+isAdmissibleAlpha :: Double -> Bool
+isAdmissibleAlpha alpha =
+    isFinite alpha
+        && alpha >= minimumConformalAlpha
+        && alpha <= maximumConformalAlpha
+
+minimumConformalAlpha :: Double
+minimumConformalAlpha = 1e-6
+
+maximumConformalAlpha :: Double
+maximumConformalAlpha = 0.999999
+
 unavailableConformal :: Double -> ConformalModel
+
 unavailableConformal alpha =
     ConformalModel
         { cmAlpha = alpha

@@ -60,8 +60,10 @@ formalVerificationSuite =
     , ("external data symbol scoping fails closed without a target symbol", testExternalDataSymbolScoping)
     , ("automatic graduation equity is session bounded", testGraduationEquitySessionBoundary)
     , ("portfolio graduation equity boundaries fail closed", testGraduationPortfolioBoundaryContract)
-    , ("quantile intervals fail closed on malformed evidence", testQuantileIntervalAdmissibilityContract)
-    , ("conformal interval width is 2*cmRadius and monotone non-decreasing (clause 5)", testConformalIntervalWidthMonotonicityContract)
+        , ("quantile intervals fail closed on malformed evidence", testQuantileIntervalAdmissibilityContract)
+    , ("conformal quantile levels fail closed when invalid", testConformalQuantileLevelAdmissibilityContract)
+    , ("conformal interval width is 2*cmRadius and monotone non-decreasing (clause 6)", testConformalIntervalWidthMonotonicityContract)
+
     , ("every formal execution obligation holds", testFormalExecutionReport)
     , ("every formal risk obligation holds", testFormalRiskReport)
     , ("every formal optimization obligation holds", testFormalOptimizationReport)
@@ -420,8 +422,52 @@ testQuantileIntervalAdmissibilityContract = do
         _ ->
             ioError (userError "expected admissible ordered quantile bounds with positive sigma")
 
+testConformalQuantileLevelAdmissibilityContract :: IO ()
+testConformalQuantileLevelAdmissibilityContract = do
+    let residuals = [0.1, 0.2, 0.3, 0.4]
+        mu = 10.0
+        invalidLevels =
+            [ -1e-6
+            , 0
+            , 1e-7
+            , 1
+            , 0.9999991
+            , 0 / 0
+            , 1 / 0
+            , -(1 / 0)
+            ]
+        lowerBoundaryModel = fitConformal 1e-6 residuals
+        upperBoundaryModel = fitConformal 0.999999 residuals
+        forgedInvalidAlpha = lowerBoundaryModel{cmAlpha = 1}
+        isUnboundedInterval (lo, hi, sigma) =
+            isInfinite lo
+                && lo < 0
+                && isInfinite hi
+                && hi > 0
+                && isNothing sigma
+    assertBool
+        "the lower supported conformal level remains admissible"
+        (cmCount lowerBoundaryModel > 0)
+    assertBool
+        "the upper supported conformal level remains admissible"
+        (cmCount upperBoundaryModel > 0)
+    forM_ invalidLevels $ \alpha ->
+        let model = fitConformal alpha residuals
+         in assertBool
+                ("invalid conformal level fails closed: " ++ show alpha)
+                ( cmCount model == 0
+                    && isInfinite (cmRadius model)
+                    && isUnboundedInterval (predictInterval model mu)
+                )
+    assertBool
+        "predictInterval rejects a forged model with an invalid conformal level"
+        ( cmCount forgedInvalidAlpha > 0
+            && isUnboundedInterval (predictInterval forgedInvalidAlpha mu)
+        )
+
 testConformalIntervalWidthMonotonicityContract :: IO ()
 testConformalIntervalWidthMonotonicityContract = do
+
     let residuals = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
         mu = 10.0
         lowerAlpha = 0.5
