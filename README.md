@@ -966,6 +966,8 @@ Autoloop never auto-resolves merge conflicts. It promotes only non-recovery bran
 
 The forever runner acquires `runner.pid` with exclusive creation and a private owner token before it clears launch artifacts or writes shared status. Active owners and recent incomplete acquisitions fail closed; proven-dead or abandoned records are quarantined for review. Before each bounded cycle starts, `cycle-sequence.json` atomically reserves the next ID from the maximum durable metrics, status, incomplete-cycle, and sequence evidence, preventing supervisor restart from reusing an issued ID.
 
+The forever runner starts no cycle while less than `AUTOLOOP_MIN_FREE_MB` (default 3072, `0` disables the check) is free on the checkout's volume; it reports the shortage as its block reason and tries again at the next interval.
+
 For ChatGPT-authenticated Codex automation, the default model is `gpt-5.6-terra`; override it with `AUTOLOOP_MODEL` or `CODEX_LOOP_MODEL` only when the selected model is available to the active account.
 
 ## Project layout

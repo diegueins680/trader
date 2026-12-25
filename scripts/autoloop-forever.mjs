@@ -23,6 +23,7 @@ import {
   uniqueStrings,
   writeJsonFileAtomic,
 } from "./autoloop-lib.mjs";
+import { describeDiskReserveShortage } from "./autoloop-disk-reserve.mjs";
 
 const ROOT = process.cwd();
 const STATE_DIR = path.join(ROOT, ".tmp", "autoloop");
@@ -302,6 +303,20 @@ async function detectPreflightBlock() {
         `clear ${relativePath(RECOVERY_BLOCK_FILE)} only after reviewing or merging the recovery patch`,
       ],
     };
+  }
+
+  let diskShortage = null;
+  try {
+    const volume = await fs.statfs(ROOT);
+    diskShortage = describeDiskReserveShortage({
+      availableBytes: Number(volume.bavail) * Number(volume.bsize),
+      minFreeMb: process.env.AUTOLOOP_MIN_FREE_MB ?? 3072,
+    });
+  } catch {
+    // A volume that cannot be measured is not treated as full.
+  }
+  if (diskShortage) {
+    return { reason: diskShortage, details: [] };
   }
 
   const requestedBackend = String(process.env.AUTOLOOP_BACKEND || "auto").trim().toLowerCase();
