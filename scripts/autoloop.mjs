@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { execFileSync } from "node:child_process";
-import { downstreamWorkflowRuns } from "./autoloop-ci.mjs";
+import { backendForModel, downstreamWorkflowRuns } from "./autoloop-cycle.mjs";
 import {
   buildActionsRunsApiPath,
   buildRemoteTrackingRefspec,
@@ -45,7 +45,11 @@ const DRY_RUN = process.argv.includes("--dry-run");
 const STATUS_FILE = resolveOptionalPath(process.env.AUTOLOOP_STATUS_FILE);
 const RUN_ID = process.env.AUTOLOOP_RUN_ID || "";
 const RUN_MODE = process.env.AUTOLOOP_RUN_MODE || "bounded";
-const REQUESTED_BACKEND = process.env.AUTOLOOP_BACKEND || "auto";
+const REQUESTED_BACKEND = backendForModel(
+  process.env.AUTOLOOP_BACKEND || "auto",
+  process.env.AUTOLOOP_MODEL,
+  Boolean(process.env.ANTHROPIC_API_KEY && process.env.OPENAI_API_KEY),
+);
 const CI_DISCOVERY_POLL_SECONDS = clampInt(process.env.AUTOLOOP_CI_DISCOVERY_POLL_SECONDS, 30, 5, 300);
 const CI_DISCOVERY_TIMEOUT_SECONDS = clampInt(process.env.AUTOLOOP_CI_DISCOVERY_TIMEOUT_SECONDS, 3000, 60, 7200);
 const FAILURE_DISCOVERY_TIMEOUT_SECONDS = clampInt(
@@ -1939,9 +1943,9 @@ function summarizeCheckSuitesForHead(headSha) {
 }
 
 main().catch(async (err) => {
-  if (err?.skipAutoloop) {
+  if (!DRY_RUN && err?.skipAutoloop) {
     const message = err instanceof Error ? err.message : String(err);
-    await updateStatus({ phase: "skipped", outcome: "skipped_openai_api_error", message });
+    await updateStatus({ phase: "skipped", outcome: `skipped_${PLANNER_BACKEND}_api_error`, message });
     console.warn(`Autoloop skipped: ${message}`);
     return;
   }

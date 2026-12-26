@@ -17,7 +17,7 @@ import {
   normalizeStation,
   parseArgs as parseRadioStationArgs,
 } from "../scripts/maintain-radio-stations.mjs";
-import { downstreamWorkflowRuns } from "../scripts/autoloop-ci.mjs";
+import { backendForModel, downstreamWorkflowRuns } from "../scripts/autoloop-cycle.mjs";
 import {
   acquireRunnerPidFile,
   buildAutoloopScratchBranchCandidates,
@@ -1166,6 +1166,15 @@ test("buildRemoteTrackingRefspec targets refs/remotes/origin for branch heads", 
     "refs/heads/autoloop/main:refs/remotes/origin/autoloop/main",
   );
   assert.equal(buildRemoteTrackingRefspec("refs/heads/main"), "refs/heads/main:refs/remotes/origin/main");
+});
+
+test("workflow model overrides select the matching API without overriding explicit backends", () => {
+  assert.equal(backendForModel("auto", "gpt-5.4", true), "openai");
+  assert.equal(backendForModel("auto", "claude-opus-4-8", true), "anthropic");
+  assert.equal(backendForModel("codex", "gpt-5.4", true), "codex");
+  assert.equal(backendForModel("auto", "gpt-5.4", false), "auto");
+  assert.equal(backendForModel("auto", undefined, true), "auto");
+  assert.equal(backendForModel("auto", "custom", true), "auto");
 });
 
 test("CI discovery ignores Autoloop itself but preserves pending and failed checks", () => {
