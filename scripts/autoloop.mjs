@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { execFileSync } from "node:child_process";
+import { downstreamWorkflowRuns } from "./autoloop-ci.mjs";
 import {
   buildActionsRunsApiPath,
   buildRemoteTrackingRefspec,
@@ -1921,7 +1922,7 @@ async function inspectLatestRemoteBranchFailureContext() {
 
 function listWorkflowRunsForHead(headSha, branchName) {
   const response = JSON.parse(runGhWithRetry(["api", buildActionsRunsApiPath(headSha, branchName, 50)]));
-  return Array.isArray(response?.workflow_runs) ? response.workflow_runs : [];
+  return downstreamWorkflowRuns(response?.workflow_runs);
 }
 
 function summarizeCheckSuitesForHead(headSha) {

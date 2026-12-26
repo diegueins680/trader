@@ -17,6 +17,7 @@ import {
   normalizeStation,
   parseArgs as parseRadioStationArgs,
 } from "../scripts/maintain-radio-stations.mjs";
+import { downstreamWorkflowRuns } from "../scripts/autoloop-ci.mjs";
 import {
   acquireRunnerPidFile,
   buildAutoloopScratchBranchCandidates,
@@ -1165,6 +1166,16 @@ test("buildRemoteTrackingRefspec targets refs/remotes/origin for branch heads", 
     "refs/heads/autoloop/main:refs/remotes/origin/autoloop/main",
   );
   assert.equal(buildRemoteTrackingRefspec("refs/heads/main"), "refs/heads/main:refs/remotes/origin/main");
+});
+
+test("CI discovery ignores Autoloop itself but preserves pending and failed checks", () => {
+  const current = { path: ".github/workflows/autoloop.yml", status: "in_progress" };
+  const previous = { path: current.path, status: "completed", conclusion: "failure" };
+  const pending = { path: ".github/workflows/ci.yml", status: "queued" };
+  const failed = { ...previous, path: ".github/workflows/autoloop-tests.yml" };
+  assert.deepEqual(downstreamWorkflowRuns([current, previous]), []);
+  assert.deepEqual(downstreamWorkflowRuns([current, pending, previous, failed]), [pending, failed]);
+  assert.deepEqual(downstreamWorkflowRuns(undefined), []);
 });
 
 test("buildActionsRunsApiPath scopes workflow run lookup to a head sha and branch", () => {

@@ -955,7 +955,7 @@ Before replacing Caddy, the deploy preserves the running container's effective c
 
 ## Automation and maintenance
 
-- `npm run autoloop` runs one bounded repo automation cycle.
+- `npm run autoloop` runs one bounded repo automation cycle. CI discovery excludes runs of the Autoloop workflow itself so a scheduled cycle can proceed while its own job is running. Use `npm run autoloop -- --dry-run` in a clean checkout to verify a proposal without committing or pushing.
 - `scripts/autoloop-forever.sh` and `scripts/install-autoloop-launchagent.sh` provide the repo-native persistent macOS lane.
 - `npm run radio:maintain` checks configured radio streams and refreshes the station file; see `scripts/radio-stations.cron.example`.
 - [docs/ai-workflow.md](docs/ai-workflow.md) documents the AI/bootstrap workflow.
