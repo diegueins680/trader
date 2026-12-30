@@ -593,3 +593,152 @@ a week, not in a day.
 - Why the share of trials failing the activity floor rose from 48 % to 63 %
   with #423.
 - §10's two-fold walk-forward evidence is unchanged.
+
+## 12. Production evidence after the prior filter (2026-12-30)
+
+Source: two **Inspect Hetzner operations** runs of 2026-12-30 (workflow runs
+52760358450 and 52761011728, reports captured 13:31 and 13:35 UTC), both
+servers on `344a6ea` (#436). The prior filter of §11 (#428) reached the
+research server on 2026-12-23 05:19 UTC. The deploys after it (#433 to #436)
+change live execution, the trading pins and web dependencies; of the research
+settings only the retained-UUID list changed. The journal sums are the same
+in both runs. The board figures come from the second, because the first read
+a board built five days earlier (last finding).
+
+| Process start (UTC) | Started by | Hours | Runs | Runs with an eligible trial | Trials | Eligible | Board combos created (take-profit-first) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 12-17 15:58 | #423 | 27.8 | 97 | 0 | 484 | 0 | 0 |
+| 12-18 19:47 | #425 | 0.6 | 1 | 0 | 4 | 0 | 0 |
+| 12-18 20:22 | #426 | 11.0 | 36 | 0 | 180 | 0 | 0 |
+| 12-19 07:22 | #424 | 35.8 | 122 | 1 | 614 | 1 | 1 (0) |
+| 12-20 19:08 | #427 | 55.1 | 194 | 0 | 970 | 0 | 0 |
+| 12-23 02:12 | #432 | 3.1 | 11 | 0 | 54 | 0 | 0 |
+| 12-23 05:19 | #428 | 37.0 | 120 | 0 | 600 | 0 | 0 |
+| 12-24 18:18 | #433 | 0.4 | 1 | 0 | 4 | 0 | 0 |
+| 12-24 18:40 | #434 | 1.7 | 4 | 0 | 20 | 0 | 0 |
+| 12-24 20:21 | #435 | 22.0 | 85 | 2 | 424 | 2 | 1 (0) |
+| 12-25 18:21 | #436, still running | 115.2 | 405 | 3 | 2,024 | 5 | 5 (0) |
+
+| Period | Hours | Runs | Trials | Eligible | Runs with an eligible trial |
+| --- | --- | --- | --- | --- | --- |
+| Before #423, stop-first trials only (§11) | 82 | 291 | 1,448 | 5 | not counted |
+| #423 to #428 (the first six rows) | 133 | 461 | 2,306 | 1 | 1 |
+| After #428 (the last five rows) | 176 | 615 | 3,072 | 7 | 5 |
+
+Where the trials end, as a share of the trials of each period:
+
+| Trial outcome | #423 to #428 | After #428 |
+| --- | --- | --- |
+| Fails the activity floor | 62.7 % | 63.9 % |
+| Fails the exposure floor | 18.5 % | 11.5 % |
+| Fails the walk-forward Sharpe mean, after the haircut | 13.8 % | 17.5 % |
+| Timeout | 3.9 % | 4.3 % |
+| Backtest failed, no gate reached | 1.0 % | 2.5 % |
+| Eligible | 0.04 % | 0.23 % |
+
+The same for each of the optimizer's two passes:
+
+| Pass | Period | Runs | Trials | Eligible | Activity | Exposure | Walk-forward Sharpe mean | Timeout | Backtest failed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `primary` | #423 to #428 | 232 | 932 | 1 | 69.6 % | 16.1 % | 7.0 % | 6.0 % | 1.2 % |
+| `primary` | After #428 | 309 | 1,236 | 1 | 76.1 % | 5.2 % | 13.2 % | 5.0 % | 0.4 % |
+| `discovery-recovery` | #423 to #428 | 229 | 1,374 | 0 | 58.0 % | 20.1 % | 18.4 % | 2.5 % | 0.9 % |
+| `discovery-recovery` | After #428 | 306 | 1,836 | 6 | 55.7 % | 15.8 % | 20.4 % | 3.9 % | 3.9 % |
+
+- **The stop-first yield is up, and seven events cannot show it.** After #428
+  the optimizer found 7 eligible trials in 615 runs, spread over 5 runs;
+  between #423 and #428 it found 1 in 461. A binomial test conditional on the
+  total gives 0.08 for the trials. Three of the seven are XRPUSDT trials
+  created within five minutes of each other, in one run: the running process
+  has five eligible trials in three runs. Runs are therefore the fairer unit,
+  5 against 1, which gives 0.19. The rate since #428, one eligible trial per
+  88 runs, is compatible with the stop-first rate before #423, one per 58: at
+  that rate 615 runs give 10.6, and seven or fewer has a probability of 0.17.
+- **§11's rule for this reading was too loose.** It said that six or more
+  eligible trials in the first week would have a 3 % chance at the rate since
+  #423. All seven fell in the first week, so by that rule the yield moved.
+  But the rule took that rate as known when it rested on one event, and it
+  counted trials as independent. The 0.19 above allows for both. More weeks
+  will not settle it: the window between #423 and #428 is closed at one event
+  in 461 runs, and the 95 % interval of that rate reaches 1.2 per 100 runs,
+  above the 0.8 runs per 100 with an eligible trial since #428.
+- **What #428 did change is where trials fail.** The exposure-floor share
+  steps down at the deploy: it is 16.7 to 19.5 % in the five processes before
+  #428 with more than 50 trials and 10.3 to 13.9 % in the three after it. It
+  fell in both passes, from 16 % to 5 % in the primary one. So more trials
+  reach the walk-forward gate, 17.7 % against 13.8 %, where nearly all still
+  fail the Sharpe-mean floor. The activity share did not move, so §11's open
+  question stands.
+- **The eligible trials come from the discovery-recovery pass.** Six of the
+  seven, in four runs, where that pass had none in 229 runs before #428 (0.11
+  by the same test). The primary pass found one in 232 runs before and one in
+  309 after.
+- **More trials fail without reaching a gate.** A record that is not
+  eligible, not under a gate and not a timeout is a trial whose backtest
+  process exited with an error or printed something the optimizer could not
+  read. In the discovery-recovery pass these went from 13 of 1,374 trials to
+  72 of 1,836, 0.9 % to 3.9 %, and the step is at the same deploy: 0.6 to
+  1.9 % of all trials in the processes before it, 2.1 to 3.0 % in those
+  after. The journal's record summary has no counter and no reason for them,
+  so the report cannot say what fails.
+- **Every eligible trial reached the board, and six are still on it.** The
+  #435 process had two on the board read on 2026-12-25 and has one today; the
+  running process has all five. The six are tiered deployable and none is
+  take-profit-first. Three are XRPUSDT 6h `ta_regime_switch` (created
+  2026-12-28 21:14 to 21:19 UTC, validated scores 0.036, 0.035 and 0.025, 28
+  or 29 round trips), a symbol with no strict deployable candidate on
+  2026-12-25. One is UNIUSDT 6h `ta_best` (`a94752ad`, 2026-12-28 02:20 UTC),
+  whose validated score of 0.280 is the highest among UNI's strict
+  candidates. The report does not list the other two, nor which of the two
+  combos of 2026-12-25 (LINKUSDT `d25287c6`, UNIUSDT `6315ebed`) left the
+  board. The six have walk-forward Sharpe means from 0.60 to 1.70 against the
+  0.3 floor, and each requested two folds, so §10's caveat applies to all.
+- **Most of the rise in deployable rows is not new combos.** The research
+  board has 47 deployable rows against 22 on 2026-12-25. Five of the 25 are
+  combos created since; the rest are older rows that changed tier. Strict
+  deployable candidates went from 0 to 12 for BCHUSDT (the newest of its top
+  three was created on 2026-11-09) and from 15 to 27 for UNIUSDT, and fell
+  from 1 to 0 for LINKUSDT and from 2 to 1 for ARBUSDT. The re-backtest loop
+  is one path that changes a stored row (60
+  `optimizer.combos.backtest_updated` events since 2026-12-24 18:40 UTC);
+  whether it explains these was not traced.
+- **Trading server.** Five 6h bots run (ARB, BCH, ETC, NEAR, UNI; #436
+  dropped DOT). ETC is short since the bar of 2026-12-28 12:00 UTC and the
+  others are flat. All five pins are on the board and deployable. The 30-day
+  replay agrees with the bots on 123 of 134 compared bars. Nine of the eleven
+  differences are UNI's: on six bars the bot was long while the replay was
+  flat, and on three it was flat while the replay was long, after two
+  max-PnL-timing exits and one market-governor hold. `/ready` reported ready
+  at the first sample on both roles, and every check passed in both runs.
+- **The first run read a board built five days earlier.** Since #418
+  `GET /optimizer/combos` answers from the body it built last; when the
+  board's inputs have changed it marks that body `X-Top-Combos-Stale: 1` and
+  rebuilds it in the background. The research API still held the body it
+  built for the inspection of 2026-12-25 18:31 UTC, so the 13:31 run got
+  that one: 22 deployable rows, the newest combo from 2026-12-25 04:50, and
+  `boardCombosCreated` 0 for a process with five eligible trials. The trading
+  API answered with a body from 2026-12-28 05:46 UTC. That request started
+  the rebuild, and the run four minutes later read boards built at 13:31 UTC.
+  The inspection did not look at the mark. Earlier runs were not affected:
+  each read a body built at most twelve minutes before it asked.
+
+**Change in this follow-up.** The inspection asks `/optimizer/combos` again
+while the body it gets is marked stale and was built before its first
+request, for up to six minutes, sending the body's tag so the server answers
+304 instead of the same body. The report's `leaderboard.freshness` says
+whether the board it used was still stale, how old it was, how many requests
+it took and how long it waited, and the workflow's new `leaderboardFresh`
+check fails a run that never got a current board. No runtime change.
+
+**Open.**
+
+- The before-and-after count cannot show whether #428 raised the stop-first
+  yield. Alternate runs without the filter would. Nothing decided here
+  depends on it.
+- What fails in the discovery-recovery trials that end without a gate or a
+  timeout, 3.9 % of them since #428, and a counter for it in the journal's
+  record summary.
+- Why about twenty older rows became deployable between 2026-12-25 and
+  2026-12-30.
+- §11's open items are unchanged: the activity share is 63 % before #428 and
+  64 % after it, and all six new combos requested two walk-forward folds.
