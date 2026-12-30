@@ -116,9 +116,40 @@ if (env.TRADER_SERVER_ROLE === "trading") await attempt("binanceTest", async () 
   const probe = await request("/binance/keys", { platform: "binance", market: "futures", binanceSymbol: "BNBUSDT", orderQuote: 10 });
   return { market: probe.market, testnet: probe.testnet, signed: probe.signed, tradeTest: probe.tradeTest };
 });
+// `/optimizer/combos` answers from the body the server built last. When the board's inputs
+// have changed since, it marks that body `X-Top-Combos-Stale: 1` and starts one rebuild in the
+// background, so after a quiet spell the first answer can be days old. The endpoint is asked
+// again until it serves a body that is not marked stale, or one built after this inspection
+// first asked: the board's inputs change every few minutes, so a body can be marked again as
+// soon as it is built. Only the marked answer is asked again; any other failure is reported
+// at once.
+const currentBoard = async () => {
+  // A rebuild waits for a replica sync pass to release the build gate and then takes under a
+  // minute: about five minutes in all at worst. This script's own test sets a shorter wait.
+  const waitMs = /^\d{1,7}$/.test(env.TRADER_INSPECT_BOARD_WAIT_MS ?? "") ? Number(env.TRADER_INSPECT_BOARD_WAIT_MS) : 360000;
+  const askedAtMs = Date.now();
+  const startedAt = performance.now();
+  let board = null, etag = null;
+  for (let requests = 1, delayMs = 1000; ; requests += 1, delayMs = Math.min(5000, delayMs * 2)) {
+    // The tag of the body already held is the validator, so the server answers 304 instead
+    // of sending that body again while it is still the one it holds.
+    const response = await fetch(apiBase + "/optimizer/combos", { headers: { ...headers, ...(etag ? { "if-none-match": etag } : {}) }, signal: AbortSignal.timeout(90000) });
+    if (response.status !== 304 || board == null) {
+      if (!response.ok) throw Error(`HTTP ${response.status} on /optimizer/combos`);
+      board = await response.json();
+      etag = response.headers.get("etag");
+    }
+    const builtAtMs = typeof board?.generatedAtMs === "number" && Number.isFinite(board.generatedAtMs) ? board.generatedAtMs : null;
+    const stale = response.headers.get("x-top-combos-stale") === "1" && !(builtAtMs != null && builtAtMs >= askedAtMs);
+    const waitedMs = Math.round(performance.now() - startedAt);
+    // Stop at the first current body, or when the next request would start after the wait.
+    if (!stale || waitedMs + delayMs > waitMs) return { board, freshness: { stale, ageMs: builtAtMs == null ? null : Date.now() - builtAtMs, requests, waitedMs, waitMs } };
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
+};
 let boardCombos = [];
 await attempt("leaderboard", async () => {
-  const board = await request("/optimizer/combos");
+  const { board, freshness } = await currentBoard();
   const combos = board.combos ?? [];
   boardCombos = combos;
   const symbols = (env.TRADER_BOT_SYMBOLS ?? "").split(",");
@@ -134,7 +165,7 @@ await attempt("leaderboard", async () => {
   const tiers = {};
   for (const combo of combos) { const tier = combo.processing?.tier ?? "unknown"; tiers[tier] = (tiers[tier] ?? 0) + 1; }
   return {
-    count: combos.length, tiers, generatedAtMs: board.generatedAtMs,
+    count: combos.length, tiers, generatedAtMs: board.generatedAtMs, freshness,
     newest: combos.slice().sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, 4).map(row),
     pins: pins.filter(Boolean).map((uuid, i) => { const combo = combos.find(x => x.uuid === uuid); return { symbol: combo?.params?.binanceSymbol ?? combo?.params?.symbol ?? (env.TRADER_SERVER_ROLE === "trading" ? symbols[i] : null), uuid, present: !!combo, processing: combo?.processing, backtest: combo ? { interval: combo.params?.interval, bars: combo.params?.bars, openThreshold: combo.openThreshold ?? combo.params?.openThreshold, tradeCount: combo.metrics?.tradeCount, roundTrips: combo.metrics?.roundTrips, positionChanges: combo.metrics?.positionChanges, exposure: combo.metrics?.exposure, avgHoldingPeriods: combo.metrics?.avgHoldingPeriods, orderQuoteFraction: combo.params?.orderQuoteFraction ?? null, maxPositionSize: combo.params?.maxPositionSize ?? null, minPositionSize: combo.params?.minPositionSize ?? null, confidenceSizing: combo.params?.confidenceSizing ?? null } : null }; }),
     // Backtest activity for the best strict deployable candidates of every symbol,
