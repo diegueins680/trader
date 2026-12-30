@@ -689,10 +689,18 @@ The same for each of the optimizer's two passes:
   or 29 round trips), a symbol with no strict deployable candidate on
   2026-12-25. One is UNIUSDT 6h `ta_best` (`a94752ad`, 2026-12-28 02:20 UTC),
   whose validated score of 0.280 is the highest among UNI's strict
-  candidates. The report does not list the other two, nor which of the two
-  combos of 2026-12-25 (LINKUSDT `d25287c6`, UNIUSDT `6315ebed`) left the
-  board. The six have walk-forward Sharpe means from 0.60 to 1.70 against the
-  0.3 floor, and each requested two folds, so §10's caveat applies to all.
+  candidates. The report lists only the four newest combos, so it does not
+  name the other two, nor which of the two combos of 2026-12-25 (LINKUSDT
+  `d25287c6`, UNIUSDT `6315ebed`) left the board. The older body the trading
+  API returned in the first run, built 2026-12-28 05:46 UTC, does: its four
+  newest combos include UNIUSDT `3aec3c82` (2026-12-26 02:49 UTC,
+  deployable) and `6315ebed`, and not `d25287c6`, the newer of the two. So
+  the five of the running process are probably three XRP and two UNI, and
+  the one that left is probably the LINK combo, which fits LINK's strict
+  count falling to zero; that is the trading server's board, not the
+  research one. The six have walk-forward Sharpe means from 0.60 to 1.70
+  against the 0.3 floor, and each requested two folds, so §10's caveat
+  applies to all.
 - **Most of the rise in deployable rows is not new combos.** The research
   board has 47 deployable rows against 22 on 2026-12-25. Five of the 25 are
   combos created since; the rest are older rows that changed tier. Strict
