@@ -28,3 +28,14 @@ This section supersedes the earlier "not executed" statements above; the older s
 Prospective window status: as of 2026-12-24 this repository holds no capture receipt and no schedule for the collector, and the registered window opened on 2026-12-02. Under the no-backfill rule every outcome-open day without a contemporaneous receipt is missing, so at most the days still ahead in the window can be collected. Whether to collect the remainder or register a new window is the owner's decision; nothing here starts collection. Note also that one failed fetch reserves the day and makes it missing, because the collector does not retry.
 
 Universe drift: the registration fixes nine symbols as the fleet of 2026-11-30. Since the 2026-12-22 pin refresh the Hetzner trading profile runs six (UNI, ARB, NEAR, BCH, DOT, ETC in deploy/hetzner/trader.trading.env.managed). Four of the nine registered symbols are still traded, and DOT and ETC are outside the registered universe, which the Haskell kernel rejects. A study on the registered universe therefore no longer describes the portfolio being traded.
+
+## Prospective window closed without collection (2026-12-31)
+
+The owner decided on 2026-12-31 not to collect the rest of the registered window. v1 is therefore historical development evidence only, and its prospective question stays unanswered.
+
+- 30 of the 49 registered outcome-open days (2026-12-02 to 2026-12-31) passed with no capture receipt, no schedule and no approved binary or archive. Under the no-backfill rule they are missing. The remaining 19 days (2027-01-01 to 2027-01-19) will not be collected.
+- No prospective decision or outcome was ever captured or inspected, so this is not early stopping on results and nothing was tuned from the window. The registration file is left unchanged as the record of what was planned.
+- The universe drifted further: main dropped DOT on 2026-12-25 (#436), so the Hetzner trading profile now runs five symbols (UNI, ARB, NEAR, BCH, ETC). Four of the nine registered symbols are still traded, and ETC is outside the registered universe.
+- Do not run scripts/research/portfolio_risk_capture_v1.py for this registration. The adoption criteria in the registration cannot be met by v1.
+
+For a successor registration (observations, not a registration): the fleet changed twice within ten days, so a snapshot of it goes stale quickly. The 1666 bp member cap was sized for nine symbols; five symbols at equal weight request 2000 bp each, and the member cap alone would then hold the scale at or below 833/1000 on every day, whatever the correlations. The collector does not retry, so one failed fetch loses the day. The outcome evaluator, the approved binary and the timestamped archive need to exist before a window opens.

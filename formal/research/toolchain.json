@@ -642,8 +642,8 @@
     "haskell/research/portfolio-risk-v1.cabal": "7efa057572fdbf68ebe0b0567ca5e012a7b1768e24f894e4ccf264c5957023d6",
     "haskell/research/cabal.project": "1414c3508d5c4ae71cd5c5507e98a058d63a01dcf4ae029741b62abab9183e0f",
     "scripts/research/portfolio_risk_proof_v1.py": "dc75fd36b0204650bdcb06662c74e765c87e0f12860427524ff72e43fef031cf",
-    "formal/research/portfolio-risk-v1-contract.md": "5fe3bd8b87514ae54b33715a25996ee40a8176bd70110abdb8685c9345e66fe7",
-    "research-notes/portfolio-risk-v1-2026-11-30/README.md": "a50007289a8a0f5cf4176b9a22dcab11cb99507df56a2e10e84261bc3cefadc2",
+    "formal/research/portfolio-risk-v1-contract.md": "5e34f8611918df923fb21e8d4f73941f754cf17ea8f97dc87a69a6da19156b40",
+    "research-notes/portfolio-risk-v1-2026-11-30/README.md": "f0a2c021bb01d4e73fd54a79ed379823403f7c02645e5b5a57c5ebf22e5b89b5",
     "scripts/research/portfolio_risk_capture_v1.py": "ff4986f8cbb7e0f4b294482256bb0a8ced5a630b7eba19026bbca15ab2c6e435",
     "research-notes/registrations/portfolio-risk-v1.json": "8e19c2e3362eaa92768cb5a6414d77ee4c6f1264fa45c6dfd10866da147dd49c",
     "scripts/research/portfolio_risk_replay_v1.py": "3b72fa1cbdb165cc97ce0ad26d745da59e2ca25cdab536dd60dc8c7284e7f5f2"
