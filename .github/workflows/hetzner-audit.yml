@@ -74,6 +74,10 @@ jobs:
             ready:!report.health?.error && report.ready?.ready===true,
             role:report.role===role,
             leaderboard:!report.leaderboard?.error,
+            // The API answers from the leaderboard it built last and rebuilds it in the
+            // background. The inspection asks again until the body is current, and this
+            // fails when the board it read was still an older one after the wait.
+            leaderboardFresh:!report.leaderboard?.error && report.leaderboard?.freshness?.stale===false,
             journal:!report.journal?.error,
             fleet:!report.fleet?.error,
             replay:role!=='trading' || (!report.replay?.error && report.replay?.totals?.failed===0),

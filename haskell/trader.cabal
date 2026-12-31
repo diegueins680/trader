@@ -64,6 +64,7 @@ executable trader-hs
                      , Trader.Method
                      , Trader.MarketGovernor
                      , Trader.MarketRisk
+                     , Trader.MakerExit
                      , Trader.MarketContext
                      , Trader.MarketDataIntegrity
                      , Trader.NeuralGovernor
@@ -363,6 +364,7 @@ test-suite trader-tests
                      , Trader.Method
                      , Trader.MarketGovernor
                      , Trader.MarketRisk
+                     , Trader.MakerExit
                      , Trader.MarketContext
                      , Trader.MarketDataIntegrity
                      , Trader.NeuralGovernor

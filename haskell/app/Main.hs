@@ -393,6 +393,7 @@ import Trader.LiveOrderIntent (
     rankedExitTarget,
  )
 import Trader.LstmPersistence (lstmModelKey)
+import Trader.MakerExit (exitMayRestAtMaker, restedExitConfirmedFlatNote, restedExitFallbackNote, restedExitFlatMessage)
 import Trader.MarketContext (MarketModel (..), buildMarketModel, marketMeasurementAt)
 import Trader.MarketDataIntegrity (
     MarketSeriesBar (..),
@@ -1855,6 +1856,42 @@ apiOrderExecutionPath order
     | otherwise = Nothing
   where
     msg = aorMessage order
+
+-- | A resting exit that left nothing to close at market (see 'restedExitFlatMessage').
+restedExitWithoutRemainder :: ApiOrderResult -> ApiOrderResult
+restedExitWithoutRemainder rested =
+    rested{aorMessage = restedExitFlatMessage (aorSent rested) filledAll (aorMessage rested)}
+  where
+    filledAll =
+        case (aorQuantity rested, aorExecutedQty rested) of
+            (Just requested, Just filled) -> filled >= requested - 1e-12
+            _ -> False
+
+{- | A resting exit whose remainder closed at market, as one order: the legs'
+filled quantities and quote amounts are summed, so the fill price is their
+average and the bot books the whole close. An unfilled rest reports the market
+close as a @market-fallback@; a partial one as @maker-partial@.
+-}
+combineRestedExit :: ApiOrderResult -> ApiOrderResult -> ApiOrderResult
+combineRestedExit rested out
+    | restFilled <= 0 = out{aorMessage = aorMessage out ++ restedExitFallbackNote (aorMessage rested)}
+    | otherwise =
+        out
+            { aorSent = True
+            , aorQuantity = aorQuantity rested
+            , aorClientOrderId = aorClientOrderId out <|> aorClientOrderId rested
+            , aorOrderId = aorOrderId out <|> aorOrderId rested
+            , aorStatus = if outFilled > 0 then aorStatus out else aorStatus rested
+            , aorExecutedQty = Just (restFilled + outFilled)
+            , aorCummulativeQuoteQty =
+                if outFilled > 0
+                    then (+) <$> aorCummulativeQuoteQty rested <*> aorCummulativeQuoteQty out
+                    else aorCummulativeQuoteQty rested
+            , aorMessage = aorMessage rested ++ " Remainder closed at market: " ++ aorMessage out
+            }
+  where
+    restFilled = if aorSent rested then fromMaybe 0 (aorExecutedQty rested) else 0
+    outFilled = if aorSent out then fromMaybe 0 (aorExecutedQty out) else 0
 
 instance ToJSON ApiOrderResult where
     toJSON order =
@@ -3385,6 +3422,7 @@ argsPublicJson args =
             , "executionMakerTimeoutSec" .= argExecutionMakerTimeoutSec args
             , "executionMakerPollMs" .= argExecutionMakerPollMs args
             , "executionMakerFallbackMarket" .= argExecutionMakerFallbackMarket args
+            , "executionMakerExits" .= argExecutionMakerExits args
             , "tuneStressVolMult" .= argTuneStressVolMult args
             , "tuneStressShock" .= argTuneStressShock args
             , "tuneStressWeight" .= argTuneStressWeight args
@@ -12253,7 +12291,7 @@ initBotState startupEntryGuard drain mBotStateDir mOps tenantKey args settings m
             then pure Nothing
             else
                 if argPositioning args == LongShort && desiredPosSignal == 0 && startPos0 /= 0
-                    then Just <$> placeBotCloseIfEnabled drain args settings latestOrder env sym
+                    then Just <$> placeBotCloseIfEnabled drain args settings latestOrder env sym MakerRestLocked
                     else
                         if isJust restoredRiskHalt && desiredPosSignal /= 0
                             then -- Still halted from the previous session: no entry and no reversal (a reversal opens new exposure). A flattening close stays allowed in either positioning mode.
@@ -15849,7 +15887,10 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
         -- and risk checks and the post); the entry is reserved first, so the bots
         -- that run meanwhile count it against the fleet caps. The lock is taken
         -- back only once the whole placement has returned, its protection orders
-        -- included, and before this candle publishes.
+        -- included, and before this candle publishes. A resting exit reserves
+        -- nothing: its open position stays published until the close returns,
+        -- so the other bots already count it (a zero reservation would count
+        -- it twice against the open-position caps).
         restingTenant = botTenantKey st
         restingSym = normalizeSymbol (botSymbol st)
         clearResting =
@@ -15861,7 +15902,7 @@ botApplyKlineSafe publish mOps metrics mJournal mWebhook topCombosCtx ctrl st k 
             let releaseNow = mask_ $ do
                     resting <- readIORef restingRef
                     unless resting $ do
-                        reserveResting signedExposure
+                        when (signedExposure /= 0) (reserveResting signedExposure)
                         writeIORef restingRef True
                         release
                 retake = do
@@ -16818,7 +16859,7 @@ botApplyKline acquireEntryLock restOutsideEntryLock publishReconciled mOps metri
     (ops', orders', trades', closeTimingSamples', openTrade', mOrder, posFinal, eqFinal, switchedApplied, orderErrors1, haltReason2, haltedAt2) <-
         if partialExitWanted
             then do
-                oPartial <- placeBotCloseIfEnabled (bcDrain ctrl) args settings latestFinal (botEnv st) (botSymbol st)
+                oPartial <- placeBotCloseIfEnabled (bcDrain ctrl) args settings latestFinal (botEnv st) (botSymbol st) MakerRestLocked
                 let opSide = if prevPos > 0 then "SELL" else "BUY"
                     orderEv = BotOrderEvent nPrev opSide priceNew openTimeNew now (lsDirectionality latestFinal) oPartial
                     ordersNew = botOrders st ++ [orderEv]
@@ -16943,16 +16984,22 @@ botApplyKline acquireEntryLock restOutsideEntryLock publishReconciled mOps metri
                             )
                     else do
                         let closeOnlySwitch = desiredPosWanted == 0 && prevPos /= 0
+                            -- A signal, take-profit or max-hold close (long-short or long-flat) may rest at
+                            -- the touch with the fleet lock released; stops and risk halts close at market under it.
+                            restingClose = closeOnlySwitch && argExecutionMakerExits args && exitMayRestAtMaker mExitReason
                         o <-
-                            if argPositioning args == LongShort && closeOnlySwitch
-                                then placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st)
+                            if restingClose
+                                then restOutsideEntryLock 0 (placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestExit)
                                 else
-                                    -- Only an entry from flat may rest outside the fleet lock: during a
-                                    -- reversal this bot's published state still shows the closed position,
-                                    -- which the other bots would net against the reservation.
-                                    if prevPos == 0
-                                        then restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize) (placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestReleased)
-                                        else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
+                                    if argPositioning args == LongShort && closeOnlySwitch
+                                        then placeBotCloseIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
+                                        else
+                                            -- Only an entry from flat may rest outside the fleet lock: during a
+                                            -- reversal this bot's published state still shows the closed position,
+                                            -- which the other bots would net against the reservation.
+                                            if prevPos == 0
+                                                then restOutsideEntryLock (fromIntegral desiredPosWanted * entrySize) (placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) . MakerRestReleased)
+                                                else placeIfEnabled (bcDrain ctrl) args settings latestOrder (botEnv st) (botSymbol st) MakerRestLocked
                         let opSide =
                                 if desiredPosWanted > prevPos
                                     then "BUY"
@@ -17509,24 +17556,39 @@ refuseWhileDraining drain sym decide = do
         then pure (noOrderResult "Server is draining; no new orders during shutdown."){aorSymbol = Just sym}
         else decide
 
-placeBotCloseIfEnabled :: DrainController -> Args -> BotSettings -> LatestSignal -> BinanceEnv -> String -> IO ApiOrderResult
-placeBotCloseIfEnabled drain args settings sig env sym =
+placeBotCloseIfEnabled :: DrainController -> Args -> BotSettings -> LatestSignal -> BinanceEnv -> String -> MakerRest -> IO ApiOrderResult
+placeBotCloseIfEnabled drain args settings sig env sym makerRest =
     refuseWhileDraining drain sym $
         if not (bsTradeEnabled settings)
             then pure (noOrderResult "Paper mode: no order sent."){aorSymbol = Just sym}
-            else placeBotCloseOrder args sym sig env (bsProtectionOrders settings)
+            else placeBotCloseOrder args sym sig env (bsProtectionOrders settings) makerRest
 
-placeBotCloseOrder :: Args -> String -> LatestSignal -> BinanceEnv -> Bool -> IO ApiOrderResult
-placeBotCloseOrder args sym sig env manageProtection =
+{- | Close the bot's position. 'MakerRestLocked' closes at market.
+'MakerRestExit' lets a full close of a live futures position rest a
+reduce-only post-only order first when @--execution-maker-exits@ is on (see
+'exitMayRestAtMaker' for which exits the candle path sends here); the close
+path then finishes at market itself, so the post-only fallback is switched
+off for this call and an unfilled rest never goes through the entry's
+market-risk re-admission. An exit is never refused.
+-}
+placeBotCloseOrder :: Args -> String -> LatestSignal -> BinanceEnv -> Bool -> MakerRest -> IO ApiOrderResult
+placeBotCloseOrder args sym sig env manageProtection makerRest =
     -- manageProtection must reflect the bot's protection setting: with False
     -- the close path's cancelProtectionOrders is a no-op, so the exchange-side
     -- STOP_MARKET/TAKE_PROFIT_MARKET triggers placed at entry survive every
     -- signal/bracket close and can later fire against an unrelated position
     -- at a stale trigger price. The close path never PLACES protection
     -- orders, so enabling management here only arms the cancel.
-    let args' = args{argPositioning = LongFlat}
+    let restingExit =
+            case makerRest of
+                MakerRestExit _ -> argExecutionMakerExits args
+                _ -> False
+        args' =
+            if restingExit
+                then args{argPositioning = LongFlat, argExecutionMakerFallbackMarket = False}
+                else args{argPositioning = LongFlat}
         sig' = sig{lsChosenDir = Just (-1)}
-     in placeOrderForSignalEx args' sym sig' env Nothing manageProtection MakerRestLocked
+     in placeOrderForSignalEx args' sym sig' env Nothing manageProtection (if restingExit then makerRest else MakerRestLocked)
 
 data BotStartupEnvPreset = BotStartupEnvPreset
     { bsepArgs :: !Args
@@ -17638,6 +17700,7 @@ applyBotStartupEnvPreset args = do
     executionMakerTimeoutSecRaw <- lookupTrimmedEnv "TRADER_EXECUTION_MAKER_TIMEOUT_SEC"
     executionMakerPollMsRaw <- lookupTrimmedEnv "TRADER_EXECUTION_MAKER_POLL_MS"
     executionMakerFallbackMarketRaw <- lookupTrimmedEnv "TRADER_EXECUTION_MAKER_FALLBACK_MARKET"
+    executionMakerExitsRaw <- lookupTrimmedEnv "TRADER_EXECUTION_MAKER_EXITS"
 
     method <-
         case methodRaw of
@@ -17670,6 +17733,7 @@ applyBotStartupEnvPreset args = do
     mExecutionMakerTimeoutSec <- readBotStartupNonNegativeDoubleEnv "TRADER_EXECUTION_MAKER_TIMEOUT_SEC" executionMakerTimeoutSecRaw
     mExecutionMakerPollMs <- readBotStartupPositiveIntEnv "TRADER_EXECUTION_MAKER_POLL_MS" executionMakerPollMsRaw
     mExecutionMakerFallbackMarket <- readBotStartupBoolEnv "TRADER_EXECUTION_MAKER_FALLBACK_MARKET" executionMakerFallbackMarketRaw
+    mExecutionMakerExits <- readBotStartupBoolEnv "TRADER_EXECUTION_MAKER_EXITS" executionMakerExitsRaw
 
     let openThreshold = fromMaybe (argOpenThreshold args) mOpenThreshold
         closeThreshold =
@@ -17698,6 +17762,7 @@ applyBotStartupEnvPreset args = do
                 , executionMakerTimeoutSecRaw
                 , executionMakerPollMsRaw
                 , executionMakerFallbackMarketRaw
+                , executionMakerExitsRaw
                 ]
         args' =
             args
@@ -17725,6 +17790,7 @@ applyBotStartupEnvPreset args = do
                 , argExecutionMakerTimeoutSec = fromMaybe (argExecutionMakerTimeoutSec args) mExecutionMakerTimeoutSec
                 , argExecutionMakerPollMs = fromMaybe (argExecutionMakerPollMs args) mExecutionMakerPollMs
                 , argExecutionMakerFallbackMarket = fromMaybe (argExecutionMakerFallbackMarket args) mExecutionMakerFallbackMarket
+                , argExecutionMakerExits = fromMaybe (argExecutionMakerExits args) mExecutionMakerExits
                 }
     pure BotStartupEnvPreset{bsepArgs = args', bsepApplied = applied}
 
@@ -18652,6 +18718,7 @@ argsCacheJsonSignal args =
             , "executionMakerTimeoutSec" .= argExecutionMakerTimeoutSec args
             , "executionMakerPollMs" .= argExecutionMakerPollMs args
             , "executionMakerFallbackMarket" .= argExecutionMakerFallbackMarket args
+            , "executionMakerExits" .= argExecutionMakerExits args
             ]
 
 argsCacheJsonBacktest :: Args -> Aeson.Value
@@ -18928,6 +18995,7 @@ argsCacheJsonBacktest args =
             , "executionMakerTimeoutSec" .= argExecutionMakerTimeoutSec args
             , "executionMakerPollMs" .= argExecutionMakerPollMs args
             , "executionMakerFallbackMarket" .= argExecutionMakerFallbackMarket args
+            , "executionMakerExits" .= argExecutionMakerExits args
             ]
 
 cacheKeyForArgs :: Text -> (Args -> Aeson.Value) -> Args -> Text
@@ -30377,11 +30445,16 @@ configured @--execution-maker-timeout-sec@, up to a quarter of the bar
 interval so the bot never sleeps through its own next candle. A partial fill
 ends any rest at once, so the filled quantity gets its protection orders, and
 a market fallback after a released rest is re-admitted on a fresh market-risk
-snapshot.
+snapshot. 'MakerRestExit' is the close counterpart of 'MakerRestReleased': a
+signal, take-profit or max-hold exit with @--execution-maker-exits@ (the bot
+close path) rests a reduce-only post-only order the same way with
+the protection orders still armed, then closes whatever is left at market
+without any re-admission.
 -}
 data MakerRest
     = MakerRestLocked
     | MakerRestReleased (IO ())
+    | MakerRestExit (IO ())
 
 -- | Longest post-only rest while the caller's locks stay held (the pre-release default).
 makerLockedRestCapSec :: Double
@@ -30545,12 +30618,14 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
     restWith =
         case makerRest of
             MakerRestReleased releaseNow -> (releaseNow >>)
+            MakerRestExit releaseNow -> (releaseNow >>)
             MakerRestLocked -> id
 
     restReleased :: Bool
     restReleased =
         case makerRest of
             MakerRestReleased _ -> True
+            MakerRestExit _ -> True
             MakerRestLocked -> False
 
     -- The entry was admitted before a released rest that can last minutes, so
@@ -31353,56 +31428,134 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                         out <- sendMarketOrderWithClientOrderId orderClientOrderId sideLabel side (Just q) Nothing (Just True)
                                         if not (aorSent out) || mode /= OrderLive
                                             then pure out
-                                            else do
-                                                let isLongClose = side == Sell
-                                                    wantSide = if isLongClose then Just "LONG" else Just "SHORT"
-                                                    normalizeSide = fmap normalizeKey
-                                                    matchesSide ps =
-                                                        case (normalizeSide ps, normalizeSide wantSide) of
-                                                            (Just "long", Just "long") -> True
-                                                            (Just "short", Just "short") -> True
-                                                            _ -> False
-                                                    isBotAlgo cid = "trader_prot_" `isPrefixOf` cid
-                                                let waitMax = 12 :: Int
-                                                    waitDelayUs = 500000
-                                                    waitLoop n = do
-                                                        amountOrErr <- trySync (fetchFuturesPositionAmt env sym) :: IO (Either SomeException Double)
-                                                        case amountOrErr of
-                                                            Right amt
-                                                                | abs amt <= 1e-12 -> pure True
-                                                                | n > 0 -> threadDelay waitDelayUs >> waitLoop (n - 1)
-                                                                | otherwise -> pure False
-                                                            Left _
-                                                                | n > 0 -> threadDelay waitDelayUs >> waitLoop (n - 1)
-                                                                | otherwise -> pure False
-                                                confirmedFlat <- waitLoop waitMax
-                                                if not confirmedFlat
-                                                    then pure out
-                                                    else do
-                                                        algoOrdersOrErr <- trySync (fetchFuturesOpenAlgoOrders env sym) :: IO (Either SomeException [FuturesAlgoOpenOrder])
-                                                        case algoOrdersOrErr of
-                                                            Left _ -> pure out
-                                                            Right orders -> do
-                                                                let filtered =
-                                                                        [ o
-                                                                        | o <- orders
-                                                                        , let symOk = normalizeKey (faoSymbol o) == normalizeKey sym
-                                                                        , symOk
-                                                                        , let mCid = faoClientAlgoId o
-                                                                        , maybe False isBotAlgo mCid
-                                                                        , let ps = faoPositionSide o
-                                                                        , case normalizeSide ps of
-                                                                            Just "long" -> matchesSide ps
-                                                                            Just "short" -> matchesSide ps
-                                                                            _ -> True
-                                                                        ]
-                                                                forM_ filtered $ \o ->
-                                                                    case faoClientAlgoId o of
-                                                                        Nothing -> pure ()
-                                                                        Just cid -> do
-                                                                            _ <- trySync (cancelFuturesAlgoOrderByClientId env cid) :: IO (Either SomeException BL.ByteString)
-                                                                            pure ()
-                                                                pure out
+                                            else cancelBotAlgoOrdersWhenFlat side >> pure out
+
+                    -- Once the position confirms flat, cancel the bot's exchange-side protection
+                    -- triggers (algo orders), which would otherwise fire on a later position.
+                    cancelBotAlgoOrdersWhenFlat :: OrderSide -> IO ()
+                    cancelBotAlgoOrdersWhenFlat side = do
+                        let isLongClose = side == Sell
+                            wantSide = if isLongClose then Just "LONG" else Just "SHORT"
+                            normalizeSide = fmap normalizeKey
+                            matchesSide ps =
+                                case (normalizeSide ps, normalizeSide wantSide) of
+                                    (Just "long", Just "long") -> True
+                                    (Just "short", Just "short") -> True
+                                    _ -> False
+                            isBotAlgo cid = "trader_prot_" `isPrefixOf` cid
+                        let waitMax = 12 :: Int
+                            waitDelayUs = 500000
+                            waitLoop n = do
+                                amountOrErr <- trySync (fetchFuturesPositionAmt env sym) :: IO (Either SomeException Double)
+                                case amountOrErr of
+                                    Right amt
+                                        | abs amt <= 1e-12 -> pure True
+                                        | n > 0 -> threadDelay waitDelayUs >> waitLoop (n - 1)
+                                        | otherwise -> pure False
+                                    Left _
+                                        | n > 0 -> threadDelay waitDelayUs >> waitLoop (n - 1)
+                                        | otherwise -> pure False
+                        confirmedFlat <- waitLoop waitMax
+                        if not confirmedFlat
+                            then pure ()
+                            else do
+                                algoOrdersOrErr <- trySync (fetchFuturesOpenAlgoOrders env sym) :: IO (Either SomeException [FuturesAlgoOpenOrder])
+                                case algoOrdersOrErr of
+                                    Left _ -> pure ()
+                                    Right orders -> do
+                                        let filtered =
+                                                [ o
+                                                | o <- orders
+                                                , let symOk = normalizeKey (faoSymbol o) == normalizeKey sym
+                                                , symOk
+                                                , let mCid = faoClientAlgoId o
+                                                , maybe False isBotAlgo mCid
+                                                , let ps = faoPositionSide o
+                                                , case normalizeSide ps of
+                                                    Just "long" -> matchesSide ps
+                                                    Just "short" -> matchesSide ps
+                                                    _ -> True
+                                                ]
+                                        forM_ filtered $ \o ->
+                                            case faoClientAlgoId o of
+                                                Nothing -> pure ()
+                                                Just cid -> do
+                                                    _ <- trySync (cancelFuturesAlgoOrderByClientId env cid) :: IO (Either SomeException BL.ByteString)
+                                                    pure ()
+
+                    -- A resting exit (a bot close given 'MakerRestExit'): a reduce-only post-only
+                    -- order at the touch rests first while the protection orders stay
+                    -- armed, so the position is never left unprotected. A stop that fires
+                    -- meanwhile closes the position, and the reduce-only order cannot
+                    -- reopen it. Whatever is still open after the rest closes at market,
+                    -- so the exit always completes. Partial exits keep the market path.
+                    restingExitWanted :: Bool
+                    restingExitWanted =
+                        case makerRest of
+                            MakerRestExit _ -> argExecutionMakerExits args && mode == OrderLive && exitScale >= 1
+                            _ -> False
+
+                    closePosition :: String -> OrderSide -> Double -> IO ApiOrderResult
+                    closePosition sideLabel side qty
+                        | restingExitWanted
+                        , Right q <- normalizeFuturesQty qty
+                        , q > 0 = do
+                            rested0 <- sendPostOnlyEntry mSf sideLabel side q Nothing (Just True)
+                            -- A post-only order whose state stayed unconfirmed may still rest:
+                            -- take it off the book before reading what is left to close.
+                            _ <- trySync (cancelFuturesOpenOrdersByClientPrefix env sym "trader_mkr_") :: IO (Either SomeException Int)
+                            -- It may also have filled further before that cancel landed, so a sent
+                            -- rest re-reads its final fill evidence.
+                            rested <-
+                                case aorClientOrderId rested0 of
+                                    Just cid | aorSent rested0 -> do
+                                        infoOrErr <- trySync (fetchOrderByClientId env sym cid) :: IO (Either SomeException BL.ByteString)
+                                        pure (either (const rested0) (maybe rested0 (`applyOrderInfo` rested0) . decodeOrderInfo) infoOrErr)
+                                    _ -> pure rested0
+                            amountOrErr <- trySync (fetchFuturesPositionAmt env sym) :: IO (Either SomeException Double)
+                            cancelProtectionOrders
+                            let restFilled = fromMaybe 0 (aorExecutedQty rested)
+                                stillOpen =
+                                    case amountOrErr of
+                                        Right amount -> if amount * posAmt > 0 then abs amount else 0
+                                        -- Unreadable: close what the rest did not fill (reduce-only either way).
+                                        Left _ -> max 0 (q - restFilled)
+                            if stillOpen <= 1e-12
+                                then do
+                                    cancelBotAlgoOrdersWhenFlat side
+                                    pure (restedExitWithoutRemainder rested)
+                                else do
+                                    out <- closeRemainder sideLabel side stillOpen
+                                    -- The legs' reported fills can miss a late maker fill; a position
+                                    -- confirmed flat afterwards is booked as a completed close.
+                                    afterOrErr <- trySync (fetchFuturesPositionAmt env sym) :: IO (Either SomeException Double)
+                                    let combined = combineRestedExit rested out
+                                    pure $
+                                        case afterOrErr of
+                                            Right amount | aorSent out && abs amount <= 1e-12 -> combined{aorMessage = aorMessage combined ++ restedExitConfirmedFlatNote}
+                                            _ -> combined
+                        | otherwise = cancelProtectionOrders >> closeOrder sideLabel side qty
+
+                    -- A partial maker fill can leave less than the venue's minimum notional.
+                    -- Reduce-only orders are exempt from that minimum (Binance -4164: "unless
+                    -- you choose reduce only"), so such a remainder is sent at its step-rounded
+                    -- quantity instead of being refused as dust.
+                    closeRemainder :: String -> OrderSide -> Double -> IO ApiOrderResult
+                    closeRemainder sideLabel side qtyRaw =
+                        case normalizeFuturesQty qtyRaw of
+                            Left err
+                                | "Notional below minNotional" `isPrefixOf` err
+                                , Just q <- belowNotionalRemainder qtyRaw -> do
+                                    out <- sendMarketOrderWithClientOrderId clientOrderId sideLabel side (Just q) Nothing (Just True)
+                                    when (aorSent out) (cancelBotAlgoOrdersWhenFlat side)
+                                    pure out
+                            _ -> closeOrder sideLabel side qtyRaw
+
+                    belowNotionalRemainder :: Double -> Maybe Double
+                    belowNotionalRemainder qtyRaw =
+                        let stepped = maybe qtyRaw (`quantizeDown` qtyRaw) (mSf >>= effectiveStep)
+                            minQ = fromMaybe 0 (mSf >>= effectiveMinQty)
+                         in if stepped > 0 && stepped >= minQ then Just stepped else Nothing
 
                     reversalCloseClientOrderId :: Maybe String
                     reversalCloseClientOrderId =
@@ -31649,12 +31802,8 @@ placeOrderForSignalEx args sym sig env mClientOrderIdOverride enableProtectionOr
                                         pure baseResult{aorMessage = "No order: already flat."}
                                     else
                                         if posAmt > 0
-                                            then do
-                                                cancelProtectionOrders
-                                                closeOrder "SELL" Sell (abs posAmt * exitScale)
-                                            else do
-                                                cancelProtectionOrders
-                                                closeOrder "BUY" Buy (abs posAmt * exitScale)
+                                            then closePosition "SELL" Sell (abs posAmt * exitScale)
+                                            else closePosition "BUY" Buy (abs posAmt * exitScale)
                     _ -> pure baseResult{aorMessage = neutralMsg}
 
     modeLabel m =
