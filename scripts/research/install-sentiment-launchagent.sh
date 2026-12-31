@@ -51,18 +51,37 @@ validate() {
 write_plist() {
   validate
   "${PYTHON_BIN}" - "${PLIST_PATH}" "${LABEL}" "${PYTHON_BIN}" "${RUNNER_PATH}" "${ROOT_DIR}" \
-    "${HOME}" "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" "${CACHE_PATH}" "${COLLECT_MINUTE}" "${STATE_DIR}" <<'PY'
+    "${HOME}" "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" "${CACHE_PATH}" "${COLLECT_MINUTE}" "${STATE_DIR}" \
+    "${TRADER_SENTIMENT_DERIBIT_CURRENCIES:-}" "${TRADER_SENTIMENT_POLYMARKET_TAGS:-}" \
+    "${TRADER_SENTIMENT_KALSHI_SERIES:-}" "${TRADER_SENTIMENT_FRED_SERIES:-}" <<'PY'
 import os
 import plistlib
 import sys
 import tempfile
 
-plist_path, label, python_bin, runner, root, home, path_value, cache, minute, state_dir = sys.argv[1:]
+plist_path, label, python_bin, runner, root, home, path_value, cache, minute, state_dir = sys.argv[1:11]
+# launchd does not inherit the installing shell: keep the source overrides in the plist.
+overrides = dict(
+    zip(
+        (
+            "TRADER_SENTIMENT_DERIBIT_CURRENCIES",
+            "TRADER_SENTIMENT_POLYMARKET_TAGS",
+            "TRADER_SENTIMENT_KALSHI_SERIES",
+            "TRADER_SENTIMENT_FRED_SERIES",
+        ),
+        sys.argv[11:15],
+    )
+)
 payload = {
     "Label": label,
     "ProgramArguments": [python_bin, runner],
     "WorkingDirectory": root,
-    "EnvironmentVariables": {"HOME": home, "PATH": path_value, "TRADER_SENTIMENT_CACHE": cache},
+    "EnvironmentVariables": {
+        "HOME": home,
+        "PATH": path_value,
+        "TRADER_SENTIMENT_CACHE": cache,
+        **{name: value for name, value in overrides.items() if value.strip()},
+    },
     "RunAtLoad": True,
     "StartCalendarInterval": {"Minute": int(minute)},
     "ProcessType": "Background",

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -113,11 +116,51 @@ with tempfile.TemporaryDirectory() as tmp:
     status = {s["source"]: s["status"] for s in fifth["sources"]}
     assert status == {"deribit": "ok", "polymarket": "ok", "kalshi": "error", "gdelt": "ok", "fred": "skipped"}, status
     assert fifth["state"] == "degraded" and fifth["failedSources"] == 1
+
+    # Without a fixed clock, a slow run stamps each first-seen row after its own response.
+    ticks = iter(range(NOW + 10 * HOUR, NOW + 10 * HOUR + 10_000_000, 1000))
+    real_time, cs.time.time = cs.time.time, lambda: next(ticks) / 1000
+    try:
+        slow = Path(tmp) / "slow.csv"
+        cs.run(slow, sources=("polymarket", "kalshi"), fetch=fetch, pause=pauses.append, fred_key="")
+    finally:
+        cs.time.time = real_time
+    seen = {r.source: r.timestamp for r in alt.read_cache(slow)}
+    assert len(set(seen.values())) == len(seen) == 4, seen                 # three tags and one series, four clocks
+    assert seen["polymarket-fed"] < seen["polymarket-economy"] < seen["polymarket-geopolitics"] < seen["kalshi-kxfed"]
+
     path = cs.write_status(cache, fifth)
     assert path.name == "sentiment-last-run.json" and path.parent.name == ".collector"
 print("ok")
 `;
   assert.match(python(program), /ok/);
+});
+
+test("sentiment LaunchAgent keeps source overrides", () => {
+  const home = mkdtempSync(join(tmpdir(), "sentiment-agent-"));
+  try {
+    const result = spawnSync(
+      "bash",
+      [fileURLToPath(new URL("../scripts/research/install-sentiment-launchagent.sh", import.meta.url)), "write-plist"],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: home,
+          TRADER_SENTIMENT_CACHE: join(home, "cache", "sentiment.csv"),
+          TRADER_SENTIMENT_POLYMARKET_TAGS: "fed crypto",
+          TRADER_SENTIMENT_KALSHI_SERIES: "",
+        },
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    const plist = readFileSync(join(home, "Library", "LaunchAgents", "ai.openclaw.trader.research-sentiment.plist"), "utf8");
+    assert.match(plist, /<key>TRADER_SENTIMENT_POLYMARKET_TAGS<\/key>\s*<string>fed crypto<\/string>/);
+    assert.doesNotMatch(plist, /TRADER_SENTIMENT_KALSHI_SERIES/);
+    assert.match(plist, /<key>TRADER_SENTIMENT_CACHE<\/key>/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("sentiment collector is not imported by trading, backtest or formal code", () => {

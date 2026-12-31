@@ -16,7 +16,8 @@ Sources (all read-only, no account data):
 Availability rules. A closed DVOL candle is a traded index that is not
 revised, so it is available at its close. A FRED vintage is available the day
 after its ``realtime_start``. Everything else is stamped with the time this
-collector first saw the value: prediction-market prices are logged as a change
+collector received the value (read after each response, not at the start of
+the run): prediction-market prices are logged as a change
 log (one row when the value changes, and at least one per UTC day), and GDELT
 hours are only recorded once they are two hours old.
 
@@ -67,6 +68,7 @@ GDELT_PAUSE_SECONDS = 6.0
 GDELT_ATTEMPTS = 2
 
 Fetch = Callable[[str, Mapping[str, str]], Any]
+Clock = Callable[[], int]
 
 
 def http_json(url: str, params: Mapping[str, str]) -> Any:
@@ -162,11 +164,11 @@ def parse_dvol(payload: Any, currency: str, now_ms: int) -> list[alt.Observation
     return out
 
 
-def collect_deribit(fetch: Fetch, now_ms: int, currencies: Sequence[str], backfill_days: int) -> list[alt.Observation]:
+def collect_deribit(fetch: Fetch, clock: Clock, currencies: Sequence[str], backfill_days: int) -> list[alt.Observation]:
     out: list[alt.Observation] = []
     for currency in currencies:
-        end = now_ms
-        start = now_ms - max(2, backfill_days) * DAY_MS
+        end = clock()
+        start = end - max(2, backfill_days) * DAY_MS
         while end > start:  # the endpoint pages backwards, 1000 candles at a time
             chunk_start = max(start, end - 1000 * HOUR_MS)
             payload = fetch(
@@ -178,7 +180,7 @@ def collect_deribit(fetch: Fetch, now_ms: int, currencies: Sequence[str], backfi
                     "end_timestamp": str(end),
                 },
             )
-            out.extend(parse_dvol(payload, currency, now_ms))
+            out.extend(parse_dvol(payload, currency, clock()))
             end = chunk_start
     return out
 
@@ -233,7 +235,7 @@ def parse_polymarket(events: Any, tag: str, now_ms: int) -> list[alt.Observation
     return out
 
 
-def collect_polymarket(fetch: Fetch, now_ms: int, tags: Sequence[str]) -> list[alt.Observation]:
+def collect_polymarket(fetch: Fetch, clock: Clock, tags: Sequence[str]) -> list[alt.Observation]:
     out: list[alt.Observation] = []
     for tag in tags:
         events = fetch(
@@ -249,7 +251,7 @@ def collect_polymarket(fetch: Fetch, now_ms: int, tags: Sequence[str]) -> list[a
         )
         if not isinstance(events, list):
             raise ValueError("polymarket events response is not a list")
-        out.extend(parse_polymarket(events, tag, now_ms))
+        out.extend(parse_polymarket(events, tag, clock()))
     return out
 
 
@@ -275,14 +277,14 @@ def parse_kalshi(payload: Any, series: str, now_ms: int) -> list[alt.Observation
     return out
 
 
-def collect_kalshi(fetch: Fetch, now_ms: int, series_list: Sequence[str]) -> list[alt.Observation]:
+def collect_kalshi(fetch: Fetch, clock: Clock, series_list: Sequence[str]) -> list[alt.Observation]:
     out: list[alt.Observation] = []
     for series in series_list:
         payload = fetch(
             "https://api.elections.kalshi.com/trade-api/v2/markets",
             {"series_ticker": series, "status": "open", "limit": "1000"},
         )
-        out.extend(parse_kalshi(payload, series, now_ms))
+        out.extend(parse_kalshi(payload, series, clock()))
     return out
 
 
@@ -322,7 +324,7 @@ def parse_gdelt(payload: Any, name: str, metric: str, now_ms: int) -> list[alt.O
 
 
 def collect_gdelt(
-    fetch: Fetch, now_ms: int, queries: Mapping[str, str], pause: Callable[[float], None]
+    fetch: Fetch, clock: Clock, queries: Mapping[str, str], pause: Callable[[float], None]
 ) -> list[alt.Observation]:
     out: list[alt.Observation] = []
     for name, query in queries.items():
@@ -339,7 +341,7 @@ def collect_gdelt(
                     throttled = not isinstance(error, urllib.error.HTTPError) or error.code == 429
                     if not throttled or attempt == GDELT_ATTEMPTS - 1:
                         raise
-            out.extend(parse_gdelt(payload, name, metric, now_ms))
+            out.extend(parse_gdelt(payload, name, metric, clock()))
     return out
 
 
@@ -373,9 +375,9 @@ def parse_fred(payload: Any, series: str, now_ms: int) -> list[alt.Observation]:
 
 
 def collect_fred(
-    fetch: Fetch, now_ms: int, series_list: Sequence[str], api_key: str, backfill_days: int
+    fetch: Fetch, clock: Clock, series_list: Sequence[str], api_key: str, backfill_days: int
 ) -> list[alt.Observation]:
-    start = _utc_day(now_ms - max(60, backfill_days) * DAY_MS)
+    start = _utc_day(clock() - max(60, backfill_days) * DAY_MS)
     out: list[alt.Observation] = []
     for series in series_list:
         payload = fetch(
@@ -389,7 +391,7 @@ def collect_fred(
                 "realtime_end": "9999-12-31",
             },
         )
-        out.extend(parse_fred(payload, series, now_ms))
+        out.extend(parse_fred(payload, series, clock()))
     return out
 
 
@@ -439,19 +441,22 @@ def run(
     pause: Callable[[float], None] = time.sleep,
     fred_key: str | None = None,
 ) -> dict[str, Any]:
-    now = round(time.time() * 1000) if now_ms is None else now_ms
+    # First-seen availability is read after each response arrives, never from
+    # the start of the run: a run that crosses a bar close must not date rows
+    # fetched after the close before it.
+    clock: Clock = (lambda: round(time.time() * 1000)) if now_ms is None else (lambda: now_ms)
     key = _fred_key() if fred_key is None else fred_key
     jobs: dict[str, Callable[[], list[alt.Observation]]] = {
         "deribit": lambda: collect_deribit(
-            fetch, now, _env_list("TRADER_SENTIMENT_DERIBIT_CURRENCIES", DEFAULT_DERIBIT_CURRENCIES), backfill_days
+            fetch, clock, _env_list("TRADER_SENTIMENT_DERIBIT_CURRENCIES", DEFAULT_DERIBIT_CURRENCIES), backfill_days
         ),
         "polymarket": lambda: collect_polymarket(
-            fetch, now, _env_list("TRADER_SENTIMENT_POLYMARKET_TAGS", DEFAULT_POLYMARKET_TAGS)
+            fetch, clock, _env_list("TRADER_SENTIMENT_POLYMARKET_TAGS", DEFAULT_POLYMARKET_TAGS)
         ),
-        "kalshi": lambda: collect_kalshi(fetch, now, _env_list("TRADER_SENTIMENT_KALSHI_SERIES", DEFAULT_KALSHI_SERIES)),
-        "gdelt": lambda: collect_gdelt(fetch, now, DEFAULT_GDELT_QUERIES, pause),
+        "kalshi": lambda: collect_kalshi(fetch, clock, _env_list("TRADER_SENTIMENT_KALSHI_SERIES", DEFAULT_KALSHI_SERIES)),
+        "gdelt": lambda: collect_gdelt(fetch, clock, DEFAULT_GDELT_QUERIES, pause),
         "fred": lambda: collect_fred(
-            fetch, now, _env_list("TRADER_SENTIMENT_FRED_SERIES", DEFAULT_FRED_SERIES), key, backfill_days
+            fetch, clock, _env_list("TRADER_SENTIMENT_FRED_SERIES", DEFAULT_FRED_SERIES), key, backfill_days
         ),
     }
     incoming: list[alt.Observation] = []
