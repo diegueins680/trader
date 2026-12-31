@@ -16,7 +16,7 @@ function python(program) {
 
 test("sentiment collector stores point-in-time rows and is idempotent", () => {
   const program = String.raw`
-import sys, tempfile, urllib.error
+import io, sys, tempfile, urllib.error, zipfile
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import alternative_data as alt
@@ -25,7 +25,7 @@ import collect_sentiment as cs
 HOUR = cs.HOUR_MS
 NOW = 1_800_000_000_000 + 30 * 60_000          # half past an hour
 TOP = NOW // HOUR * HOUR
-state = {"fed_bid": "0.61", "gdelt_failures": 1, "dvol_close": 58.4}
+state = {"fed_bid": "0.61", "dvol_close": 58.4}
 
 def fetch(url, params):
     if "deribit" in url:
@@ -45,14 +45,6 @@ def fetch(url, params):
             "yes_bid_dollars": "0.2200", "yes_ask_dollars": "0.2600", "last_price_dollars": "0.2000"}
         return {"markets": [mk("E-1", "2027-01-27T00:00:00Z", "E-1-A"), mk("E-2", "2027-03-17T00:00:00Z", "E-2-A"),
                             mk("E-3", "2027-04-28T00:00:00Z", "E-3-A")]}
-    if "gdelt" in url:
-        if state["gdelt_failures"]:
-            state["gdelt_failures"] -= 1
-            raise urllib.error.HTTPError(url, 429, "Too Many Requests", None, None)
-        stamp = lambda ms: __import__("datetime").datetime.fromtimestamp(ms / 1000, __import__("datetime").timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        old, fresh = TOP - 5 * HOUR, TOP - HOUR
-        return {"timeline": [{"data": [{"date": stamp(old), "value": -2.0}, {"date": stamp(old + 900_000), "value": -1.0},
-                                        {"date": stamp(fresh), "value": 9.0}]}]}
     if "stlouisfed" in url:
         assert params["api_key"] == "k" and params["realtime_end"] == "9999-12-31"
         return {"observations": [
@@ -65,10 +57,30 @@ def fetch(url, params):
         ]}
     raise AssertionError(url)
 
-pauses = []
+MISSING = cs._gdelt_stamp(TOP - 3 * HOUR + 2 * 900_000)       # second quarter of one hour never published
+files = []
+
+def fetch_file(url):
+    assert url.startswith("https://data.gdeltproject.org/gdeltv2/") and url.endswith(".gkg.csv.zip"), url
+    files.append(url)
+    if MISSING in url:
+        return None
+    line = lambda link, themes, tone: "\t".join(["id", "stamp", "1", "site", link, "", "", themes, ""] + [""] * 6 + [f"{tone},1,2"])
+    body = "\n".join([
+        line("http://a/x", "TAX_X;ECON_BITCOIN", -2.0),
+        line("http://a/crypto-rally", "TAX_X", -1.0),          # matched by its URL only
+        line("http://a/y", "ARMEDCONFLICT;TAX_X", -4.0),
+        line("http://a/z", "TAX_X", 1.0),
+        "short\trow",
+    ]) + "\n"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        bundle.writestr("x.gkg.csv", body)
+    return buffer.getvalue()
+
 with tempfile.TemporaryDirectory() as tmp:
     cache = Path(tmp) / "sentiment.csv"
-    run = lambda now, key="k": cs.run(cache, fetch=fetch, now_ms=now, pause=pauses.append, fred_key=key)
+    run = lambda now, key="k": cs.run(cache, fetch=fetch, fetch_file=fetch_file, now_ms=now, fred_key=key)
     first = run(NOW)
     assert first["state"] == "ok" and first["failedSources"] == 0, first
     rows = alt.read_cache(cache)
@@ -85,10 +97,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert {r.metric for r in by("kalshi")} == {"E-1-A", "E-2-A"}       # nearest two events only
     assert all(r.value == 0.24 for r in by("kalshi"))
 
-    # GDELT: hourly mean of settled hours only, after one throttled attempt.
-    tone = [r for r in by("gdelt-crypto") if r.metric == "news_tone"]
-    assert [(r.eventTime, r.value) for r in tone] == [(TOP - 5 * HOUR, -1.5)] and tone[0].timestamp == NOW
-    assert len(pauses) >= 7 and min(pauses) >= 5
+    # GDELT: an hour is its four bulk files, available 15 minutes after it ends; an hour
+    # with an unpublished file is left out.
+    crypto = {(r.eventTime, r.metric): r for r in by("gdelt-crypto")}
+    latest = crypto[(TOP - HOUR, "news_tone")]
+    assert (latest.value, latest.timestamp, latest.availabilityMode) == (-1.5, TOP + 900_000, "explicit")
+    assert crypto[(TOP - HOUR, "news_volume_share")].value == 50.0
+    assert {r.eventTime for r in by("gdelt")} == {TOP - k * HOUR for k in range(1, 25)} - {TOP - 3 * HOUR}
+    assert {r.metric for r in by("gdelt-monetary_policy")} == {"news_volume_share"}   # no article, so no tone
+    assert {r.value for r in by("gdelt-geopolitical_risk") if r.metric == "news_tone"} == {-4.0}
+    assert len(files) == 23 * 4 + 2
 
     # FRED: each vintage is its own release, available the day after it was published.
     fred = sorted((r.revision, r.value, r.timestamp - alt._timestamp_ms(r.revision)) for r in by("fred") if r.metric == "dgs10")
@@ -106,8 +124,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # A second run an hour later adds nothing when nothing changed.
     count = len(rows)
+    del files[:]
     second = run(NOW + HOUR)
-    assert second["newRows"] == 2, second                                # the two DVOL candles that closed meanwhile
+    assert second["newRows"] == 7, second            # two DVOL candles and one GDELT hour that closed meanwhile
+    assert len(files) == 4 + 2, files                # stored hours are not downloaded again; the gap is retried
     # A changed price is a new first-seen row; the old one keeps its time.
     state["fed_bid"] = "0.63"
     third = run(NOW + 2 * HOUR)
@@ -116,7 +136,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # A provider rewriting a closed candle is dropped, not allowed to fail the batch.
     state["dvol_close"] = 99.0
-    fourth = cs.run(cache, sources=("deribit", "kalshi"), fetch=fetch, now_ms=NOW + 2 * HOUR, pause=pauses.append, fred_key="")
+    fourth = cs.run(cache, sources=("deribit", "kalshi"), fetch=fetch, now_ms=NOW + 2 * HOUR, fred_key="")
     assert fourth["explicitConflictsDropped"] >= 1 and fourth["state"] == "ok", fourth
     assert not [r for r in alt.read_cache(cache) if r.source == "deribit-dvol" and r.value == 99.0]
 
@@ -125,17 +145,28 @@ with tempfile.TemporaryDirectory() as tmp:
         if "kalshi" in url:
             raise ValueError("boom")
         return fetch(url, params)
-    fifth = cs.run(cache, fetch=broken, now_ms=NOW + 3 * HOUR, pause=pauses.append, fred_key="")
+    fifth = cs.run(cache, fetch=broken, fetch_file=fetch_file, now_ms=NOW + 3 * HOUR, fred_key="")
     status = {s["source"]: s["status"] for s in fifth["sources"]}
     assert status == {"deribit": "ok", "polymarket": "ok", "kalshi": "error", "gdelt": "ok", "fred": "skipped"}, status
     assert fifth["state"] == "degraded" and fifth["failedSources"] == 1
+
+    # A download that fails midway keeps the hours already built; failing at once is an error.
+    def flaky(url):
+        if len(files) >= 8:
+            raise urllib.error.URLError("down")
+        return fetch_file(url)
+    del files[:]
+    partial = cs.run(Path(tmp) / "partial.csv", sources=("gdelt",), fetch_file=flaky, now_ms=NOW)
+    assert partial["state"] == "ok" and partial["newRows"] == 10, partial
+    dead = cs.run(Path(tmp) / "dead.csv", sources=("gdelt",), fetch_file=flaky, now_ms=NOW)
+    assert dead["state"] == "degraded" and dead["newRows"] == 0, dead
 
     # Without a fixed clock, a slow run stamps each first-seen row after its own response.
     ticks = iter(range(NOW + 10 * HOUR, NOW + 10 * HOUR + 10_000_000, 1000))
     real_time, cs.time.time = cs.time.time, lambda: next(ticks) / 1000
     try:
         slow = Path(tmp) / "slow.csv"
-        cs.run(slow, sources=("polymarket", "kalshi"), fetch=fetch, pause=pauses.append, fred_key="")
+        cs.run(slow, sources=("polymarket", "kalshi"), fetch=fetch, fred_key="")
     finally:
         cs.time.time = real_time
     seen = {r.source: r.timestamp for r in alt.read_cache(slow)}

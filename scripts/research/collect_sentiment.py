@@ -11,7 +11,8 @@ Sources (all read-only, no account data):
                  symbol-scoped rows; every other source is global)
 * ``polymarket`` yes-probabilities of the busiest open markets per topic tag
 * ``kalshi``     yes-probabilities of the nearest events of each series
-* ``gdelt``      hourly news tone and coverage share per query
+* ``gdelt``      hourly news tone and coverage share per topic, from GDELT's
+                 15-minute bulk files
 * ``fred``       macro series with their release vintages (needs an API key)
 
 Availability rules. A closed DVOL candle is a traded index that is not
@@ -19,8 +20,9 @@ revised, so it is available at its close. A FRED vintage is available the day
 after its ``realtime_start``. Everything else is stamped with the time this
 collector received the value (read after each response, not at the start of
 the run): prediction-market prices are logged as a change
-log (one row when the value changes, and at least one per UTC day), and GDELT
-hours are only recorded once they are two hours old.
+log (one row when the value changes, and at least one per UTC day). A GDELT
+hour is built from its four immutable 15-minute files, so it is available 15
+minutes after the hour ends and is only stored once all four files exist.
 
 This is research plumbing. Nothing here is read by the trading or backtest
 paths.
@@ -29,6 +31,7 @@ paths.
 from __future__ import annotations
 
 import argparse
+import io
 from datetime import datetime, timezone
 import json
 import math
@@ -41,6 +44,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 import alternative_data as alt
 
@@ -55,20 +59,34 @@ SOURCES = ("deribit", "polymarket", "kalshi", "gdelt", "fred")
 DEFAULT_DERIBIT_CURRENCIES = ("BTC", "ETH")
 DEFAULT_POLYMARKET_TAGS = ("fed", "economy", "geopolitics")
 DEFAULT_KALSHI_SERIES = ("KXFED",)
-DEFAULT_GDELT_QUERIES = {
-    "crypto": "(bitcoin OR cryptocurrency OR ethereum)",
-    "monetary_policy": '("federal reserve" OR "interest rates" OR inflation)',
-    "geopolitical_risk": "(war OR sanctions OR tariffs)",
+# topic -> (GKG themes, words looked for in the article URL); either one matches.
+DEFAULT_GDELT_TOPICS: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "crypto": (frozenset({"ECON_BITCOIN"}), ("bitcoin", "crypto", "ethereum")),
+    "monetary_policy": (
+        frozenset(
+            {
+                "ECON_CENTRALBANK",
+                "ECON_INTEREST_RATES",
+                "ECON_INFLATION",
+                "EPU_POLICY_FEDERAL_RESERVE",
+                "EPU_CATS_MONETARY_POLICY",
+            }
+        ),
+        (),
+    ),
+    "geopolitical_risk": (frozenset({"ARMEDCONFLICT", "SANCTIONS"}), ("tariff",)),
 }
 DEFAULT_FRED_SERIES = ("DGS10", "DGS2", "DTWEXBGS", "VIXCLS", "WALCL", "RRPONTSYD")
 POLYMARKET_EVENTS_PER_TAG = 4
 POLYMARKET_MARKETS_PER_EVENT = 12
 KALSHI_EVENTS_PER_SERIES = 2
-GDELT_SETTLE_MS = 2 * HOUR_MS
-GDELT_PAUSE_SECONDS = 6.0
-GDELT_ATTEMPTS = 2
+GDELT_FILES = "https://data.gdeltproject.org/gdeltv2"
+GDELT_PUBLISH_MARGIN_MS = 15 * 60_000
+GDELT_LOOKBACK_HOURS = 24
+GDELT_MAX_BACKFILL_DAYS = 7  # a day of bulk files is about half a gigabyte
 
 Fetch = Callable[[str, Mapping[str, str]], Any]
+FetchFile = Callable[[str], "bytes | None"]
 Clock = Callable[[], int]
 
 
@@ -83,6 +101,18 @@ def http_json(url: str, params: Mapping[str, str]) -> Any:
         return json.loads(body)
     except json.JSONDecodeError as error:
         raise ValueError(f"response is not JSON: {body[:80]!r}") from error
+
+
+def http_file(url: str) -> bytes | None:
+    """Download one file; ``None`` when the provider has not published it."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return response.read()
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
 
 
 def _observation(
@@ -294,58 +324,98 @@ def collect_kalshi(fetch: Fetch, clock: Clock, series_list: Sequence[str]) -> li
 # --- GDELT ------------------------------------------------------------------
 
 
-def parse_gdelt(payload: Any, name: str, metric: str, now_ms: int) -> list[alt.Observation]:
-    buckets: dict[int, list[float]] = {}
-    for series in payload.get("timeline", []):
-        for point in series.get("data", []):
-            value = _number(point.get("value"))
-            if value is None:
-                continue
-            stamp = datetime.strptime(point["date"], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-            hour = int(stamp.timestamp() * 1000) // HOUR_MS * HOUR_MS
-            buckets.setdefault(hour, []).append(value)
-    out = []
-    for hour, values in sorted(buckets.items()):
-        if hour + HOUR_MS > now_ms - GDELT_SETTLE_MS:  # late articles still arriving
-            continue
-        out.append(
-            _observation(
-                source=f"gdelt-{name}",
-                family="news",
-                metric=metric,
-                entity="",
-                value=round(sum(values) / len(values), 4),
-                event_time=hour,
-                available=now_ms,
-                ingested_at=now_ms,
-                mode="first_seen",
-                aggregation="mean",
-                max_age_ms=DAY_MS,
-            )
-        )
-    return out
+def parse_gkg(
+    archive: bytes, topics: Mapping[str, tuple[frozenset[str], tuple[str, ...]]]
+) -> tuple[int, dict[str, tuple[int, float]]]:
+    """Count one 15-minute GKG file: all articles, and (count, tone sum) per topic."""
+    total = 0
+    matched = {name: (0, 0.0) for name in topics}
+    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+        for member in bundle.namelist():
+            with bundle.open(member) as handle:
+                for raw in handle:
+                    fields = raw.decode("utf-8", "replace").rstrip("\n").split("\t")
+                    if len(fields) < 16:
+                        continue
+                    tone = _number(fields[15].split(",")[0])
+                    if tone is None:
+                        continue
+                    total += 1
+                    themes = set(fields[7].split(";"))
+                    url = fields[4].lower()
+                    for name, (wanted, words) in topics.items():
+                        if not wanted.isdisjoint(themes) or any(word in url for word in words):
+                            count, tone_sum = matched[name]
+                            matched[name] = (count + 1, tone_sum + tone)
+    return total, matched
+
+
+def _gdelt_stamp(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y%m%d%H%M%S")
 
 
 def collect_gdelt(
-    fetch: Fetch, clock: Clock, queries: Mapping[str, str], pause: Callable[[float], None]
+    fetch_file: FetchFile,
+    clock: Clock,
+    topics: Mapping[str, tuple[frozenset[str], tuple[str, ...]]],
+    done_hours: Iterable[int],
+    backfill_days: int,
 ) -> list[alt.Observation]:
+    done = set(done_hours)
+    newest = ((clock() - GDELT_PUBLISH_MARGIN_MS) // HOUR_MS - 1) * HOUR_MS
+    lookback = max(GDELT_LOOKBACK_HOURS, min(backfill_days, GDELT_MAX_BACKFILL_DAYS) * 24)
     out: list[alt.Observation] = []
-    for name, query in queries.items():
-        for mode, metric in (("timelinetone", "news_tone"), ("timelinevol", "news_volume_share")):
-            params = {"query": query, "mode": mode, "format": "json", "timespan": "1d"}
-            for attempt in range(GDELT_ATTEMPTS):
-                # The API asks for one request per five seconds and answers a
-                # faster caller with HTTP 429 or a plain-text notice.
-                pause(GDELT_PAUSE_SECONDS * (attempt + 1))
-                try:
-                    payload = fetch("https://api.gdeltproject.org/api/v2/doc/doc", params)
+    for hour in range(newest - (lookback - 1) * HOUR_MS, newest + 1, HOUR_MS):
+        if hour in done:
+            continue
+        total = 0
+        matched = {name: (0, 0.0) for name in topics}
+        try:
+            # The file stamped T holds the articles of the 15 minutes before T.
+            for quarter in range(1, 5):
+                archive = fetch_file(f"{GDELT_FILES}/{_gdelt_stamp(hour + quarter * 900_000)}.gkg.csv.zip")
+                if archive is None:
                     break
-                except (urllib.error.HTTPError, ValueError) as error:
-                    throttled = not isinstance(error, urllib.error.HTTPError) or error.code == 429
-                    if not throttled or attempt == GDELT_ATTEMPTS - 1:
-                        raise
-            out.extend(parse_gdelt(payload, name, metric, clock()))
+                file_total, file_matched = parse_gkg(archive, topics)
+                total += file_total
+                for name, (count, tone_sum) in file_matched.items():
+                    matched[name] = (matched[name][0] + count, matched[name][1] + tone_sum)
+            else:
+                archive = b""
+        except (urllib.error.URLError, OSError, zipfile.BadZipFile):
+            if not out:
+                raise
+            break  # keep the hours already built; the next run resumes here
+        if archive is None or total == 0:  # a file is missing: retry while the hour is in the lookback
+            continue
+        available = hour + HOUR_MS + GDELT_PUBLISH_MARGIN_MS
+        now_ms = clock()
+        for name, (count, tone_sum) in matched.items():
+            values = [("news_volume_share", "percent", 100.0 * count / total)]
+            if count:
+                values.append(("news_tone", "", tone_sum / count))
+            for metric, unit, value in values:
+                out.append(
+                    _observation(
+                        source=f"gdelt-{name}",
+                        family="news",
+                        metric=metric,
+                        entity="",
+                        value=round(value, 4),
+                        event_time=hour,
+                        available=available,
+                        ingested_at=now_ms,
+                        mode="explicit",
+                        unit=unit,
+                        aggregation="mean",
+                        max_age_ms=DAY_MS,
+                    )
+                )
     return out
+
+
+def _gdelt_done_hours(cache_path: Path) -> set[int]:
+    return {row.eventTime for row in alt.read_cache(cache_path) if row.source.startswith("gdelt-")}
 
 
 # --- FRED vintages ----------------------------------------------------------
@@ -452,8 +522,8 @@ def run(
     sources: Sequence[str] = SOURCES,
     backfill_days: int = 0,
     fetch: Fetch = http_json,
+    fetch_file: FetchFile = http_file,
     now_ms: int | None = None,
-    pause: Callable[[float], None] = time.sleep,
     fred_key: str | None = None,
 ) -> dict[str, Any]:
     # First-seen availability is read after each response arrives, never from
@@ -469,7 +539,9 @@ def run(
             fetch, clock, _env_list("TRADER_SENTIMENT_POLYMARKET_TAGS", DEFAULT_POLYMARKET_TAGS)
         ),
         "kalshi": lambda: collect_kalshi(fetch, clock, _env_list("TRADER_SENTIMENT_KALSHI_SERIES", DEFAULT_KALSHI_SERIES)),
-        "gdelt": lambda: collect_gdelt(fetch, clock, DEFAULT_GDELT_QUERIES, pause),
+        "gdelt": lambda: collect_gdelt(
+            fetch_file, clock, DEFAULT_GDELT_TOPICS, _gdelt_done_hours(cache_path), backfill_days
+        ),
         "fred": lambda: collect_fred(
             fetch, clock, _env_list("TRADER_SENTIMENT_FRED_SERIES", DEFAULT_FRED_SERIES), key, backfill_days
         ),
@@ -521,7 +593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cache", default=os.environ.get("TRADER_SENTIMENT_CACHE", str(DEFAULT_CACHE)))
     parser.add_argument("--sources", default=",".join(SOURCES), help="comma-separated subset of: " + ", ".join(SOURCES))
     parser.add_argument(
-        "--backfill-days", type=int, default=0, help="also load this many days of DVOL candles and FRED vintages"
+        "--backfill-days", type=int, default=0, help="also load this many days of DVOL candles, FRED vintages and (at most 7 days of) GDELT hours"
     )
     args = parser.parse_args(argv)
     chosen = tuple(name for name in args.sources.replace(",", " ").split())
