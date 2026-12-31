@@ -7,7 +7,8 @@ schema, so ``alternative_data.py panel --cache`` can align them to bars.
 
 Sources (all read-only, no account data):
 
-* ``deribit``    hourly BTC/ETH DVOL implied-volatility index candles
+* ``deribit``    hourly BTC/ETH DVOL implied-volatility index candles (the only
+                 symbol-scoped rows; every other source is global)
 * ``polymarket`` yes-probabilities of the busiest open markets per topic tag
 * ``kalshi``     yes-probabilities of the nearest events of each series
 * ``gdelt``      hourly news tone and coverage share per query
@@ -197,14 +198,16 @@ def _probability(bid: Any, ask: Any, last: Any) -> float | None:
     return None
 
 
-def _change_log_row(source: str, entity: str, value: float, opened_ms: int, now_ms: int) -> alt.Observation:
+def _change_log_row(source: str, market: str, value: float, opened_ms: int, now_ms: int) -> alt.Observation:
     # The release key is (market, UTC day): the cache keeps a new row only when
-    # the value differs from the last one recorded for that day.
+    # the value differs from the last one recorded for that day. The market id
+    # is the metric and the entity stays empty: panels read ``entity`` as a
+    # traded symbol, and these rows are global.
     return _observation(
         source=source,
         family="prediction_market",
-        metric="probability",
-        entity=entity,
+        metric=market,
+        entity="",
         value=value,
         event_time=min(opened_ms, now_ms),
         available=now_ms,
@@ -310,7 +313,7 @@ def parse_gdelt(payload: Any, name: str, metric: str, now_ms: int) -> list[alt.O
                 source=f"gdelt-{name}",
                 family="news",
                 metric=metric,
-                entity=name,
+                entity="",
                 value=round(sum(values) / len(values), 4),
                 event_time=hour,
                 available=now_ms,
@@ -361,7 +364,7 @@ def parse_fred(payload: Any, series: str, now_ms: int) -> list[alt.Observation]:
                 source="fred",
                 family="macro",
                 metric=series.lower(),
-                entity=series,
+                entity="",
                 value=value,
                 event_time=event,
                 available=max(event, vintage) + DAY_MS,

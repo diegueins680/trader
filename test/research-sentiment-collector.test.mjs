@@ -76,10 +76,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (dvol.eventTime, dvol.timestamp, dvol.value, dvol.availabilityMode) == (TOP - HOUR, TOP, 58.4, "explicit")
 
     # Prediction markets: mid of a tight book, last trade for a wide one, first seen now.
-    poly = {r.entity: r for r in by("polymarket-fed")}
+    poly = {r.metric: r for r in by("polymarket-fed")}
     assert set(poly) == {"fed-cut-jan", "wide-book"} and poly["fed-cut-jan"].value == 0.62 and poly["wide-book"].value == 0.4
     assert all(r.timestamp == NOW and r.availabilityMode == "first_seen" for r in poly.values())
-    assert {r.entity for r in by("kalshi")} == {"E-1-A", "E-2-A"}       # nearest two events only
+    assert {r.metric for r in by("kalshi")} == {"E-1-A", "E-2-A"}       # nearest two events only
     assert all(r.value == 0.24 for r in by("kalshi"))
 
     # GDELT: hourly mean of settled hours only, after one throttled attempt.
@@ -88,8 +88,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert len(pauses) >= 7 and min(pauses) >= 5
 
     # FRED: each vintage is its own release, available the day after it was published.
-    fred = sorted((r.revision, r.value, r.timestamp - alt._timestamp_ms(r.revision)) for r in by("fred") if r.entity == "DGS10")
+    fred = sorted((r.revision, r.value, r.timestamp - alt._timestamp_ms(r.revision)) for r in by("fred") if r.metric == "dgs10")
     assert fred == [("2026-12-02", 4.10, cs.DAY_MS), ("2026-12-09", 4.12, cs.DAY_MS)], fred
+
+    # Only DVOL is symbol-scoped: a BTC panel keeps every global source and drops ETH's index.
+    scoped = alt._eligible_panel_observations(rows, last_close=NOW + 30 * cs.DAY_MS, symbol="BTCUSDT", base_symbol="BTC")
+    assert {r.source.split("-")[0] for r in scoped} == {"deribit", "polymarket", "kalshi", "gdelt", "fred"}
+    assert {r.entity for r in scoped} == {"BTC", ""} and any(r.entity == "ETH" for r in rows)
 
     # A second run an hour later adds nothing when nothing changed.
     count = len(rows)
@@ -98,7 +103,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # A changed price is a new first-seen row; the old one keeps its time.
     state["fed_bid"] = "0.63"
     third = run(NOW + 2 * HOUR)
-    history = sorted((r.timestamp, r.value) for r in alt.read_cache(cache) if r.source == "polymarket-fed" and r.entity == "fed-cut-jan")
+    history = sorted((r.timestamp, r.value) for r in alt.read_cache(cache) if r.source == "polymarket-fed" and r.metric == "fed-cut-jan")
     assert history == [(NOW, 0.62), (NOW + 2 * HOUR, 0.63)], history
 
     # A provider rewriting a closed candle is dropped, not allowed to fail the batch.
