@@ -1,0 +1,548 @@
+[
+  {
+    "outcomeEnd": 1788220800000,
+    "decision": 1788134460000,
+    "shrunk": 721,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788307200000,
+    "decision": 1788220860000,
+    "shrunk": 721,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788393600000,
+    "decision": 1788307260000,
+    "shrunk": 726,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788480000000,
+    "decision": 1788393660000,
+    "shrunk": 725,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788566400000,
+    "decision": 1788480060000,
+    "shrunk": 704,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788652800000,
+    "decision": 1788566460000,
+    "shrunk": 702,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788739200000,
+    "decision": 1788652860000,
+    "shrunk": 679,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788825600000,
+    "decision": 1788739260000,
+    "shrunk": 674,
+    "diagonal": 824
+  },
+  {
+    "outcomeEnd": 1788912000000,
+    "decision": 1788825660000,
+    "shrunk": 666,
+    "diagonal": 793
+  },
+  {
+    "outcomeEnd": 1788998400000,
+    "decision": 1788912060000,
+    "shrunk": 666,
+    "diagonal": 793
+  },
+  {
+    "outcomeEnd": 1789084800000,
+    "decision": 1788998460000,
+    "shrunk": 659,
+    "diagonal": 793
+  },
+  {
+    "outcomeEnd": 1789171200000,
+    "decision": 1789084860000,
+    "shrunk": 648,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789257600000,
+    "decision": 1789171260000,
+    "shrunk": 650,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789344000000,
+    "decision": 1789257660000,
+    "shrunk": 655,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789430400000,
+    "decision": 1789344060000,
+    "shrunk": 651,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789516800000,
+    "decision": 1789430460000,
+    "shrunk": 652,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789603200000,
+    "decision": 1789516860000,
+    "shrunk": 647,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789689600000,
+    "decision": 1789603260000,
+    "shrunk": 643,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789776000000,
+    "decision": 1789689660000,
+    "shrunk": 625,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789862400000,
+    "decision": 1789776060000,
+    "shrunk": 577,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1789948800000,
+    "decision": 1789862460000,
+    "shrunk": 576,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1790035200000,
+    "decision": 1789948860000,
+    "shrunk": 575,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1790121600000,
+    "decision": 1790035260000,
+    "shrunk": 572,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1790208000000,
+    "decision": 1790121660000,
+    "shrunk": 566,
+    "diagonal": 769
+  },
+  {
+    "outcomeEnd": 1790294400000,
+    "decision": 1790208060000,
+    "shrunk": 554,
+    "diagonal": 713
+  },
+  {
+    "outcomeEnd": 1790380800000,
+    "decision": 1790294460000,
+    "shrunk": 557,
+    "diagonal": 713
+  },
+  {
+    "outcomeEnd": 1790467200000,
+    "decision": 1790380860000,
+    "shrunk": 564,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1790553600000,
+    "decision": 1790467260000,
+    "shrunk": 564,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1790640000000,
+    "decision": 1790553660000,
+    "shrunk": 565,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1790726400000,
+    "decision": 1790640060000,
+    "shrunk": 557,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1790812800000,
+    "decision": 1790726460000,
+    "shrunk": 561,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1790899200000,
+    "decision": 1790812860000,
+    "shrunk": 562,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1790985600000,
+    "decision": 1790899260000,
+    "shrunk": 562,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791072000000,
+    "decision": 1790985660000,
+    "shrunk": 563,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791158400000,
+    "decision": 1791072060000,
+    "shrunk": 563,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791244800000,
+    "decision": 1791158460000,
+    "shrunk": 564,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791331200000,
+    "decision": 1791244860000,
+    "shrunk": 565,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791417600000,
+    "decision": 1791331260000,
+    "shrunk": 562,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791504000000,
+    "decision": 1791417660000,
+    "shrunk": 555,
+    "diagonal": 738
+  },
+  {
+    "outcomeEnd": 1791590400000,
+    "decision": 1791504060000,
+    "shrunk": 535,
+    "diagonal": 598
+  },
+  {
+    "outcomeEnd": 1791676800000,
+    "decision": 1791590460000,
+    "shrunk": 535,
+    "diagonal": 598
+  },
+  {
+    "outcomeEnd": 1791763200000,
+    "decision": 1791676860000,
+    "shrunk": 534,
+    "diagonal": 598
+  },
+  {
+    "outcomeEnd": 1791849600000,
+    "decision": 1791763260000,
+    "shrunk": 535,
+    "diagonal": 598
+  },
+  {
+    "outcomeEnd": 1791936000000,
+    "decision": 1791849660000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792022400000,
+    "decision": 1791936060000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792108800000,
+    "decision": 1792022460000,
+    "shrunk": 512,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792195200000,
+    "decision": 1792108860000,
+    "shrunk": 512,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792281600000,
+    "decision": 1792195260000,
+    "shrunk": 511,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792368000000,
+    "decision": 1792281660000,
+    "shrunk": 508,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792454400000,
+    "decision": 1792368060000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792540800000,
+    "decision": 1792454460000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792627200000,
+    "decision": 1792540860000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792713600000,
+    "decision": 1792627260000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792800000000,
+    "decision": 1792713660000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792886400000,
+    "decision": 1792800060000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1792972800000,
+    "decision": 1792886460000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1793059200000,
+    "decision": 1792972860000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1793145600000,
+    "decision": 1793059260000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1793232000000,
+    "decision": 1793145660000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1793318400000,
+    "decision": 1793232060000,
+    "shrunk": 515,
+    "diagonal": 515
+  },
+  {
+    "outcomeEnd": 1793404800000,
+    "decision": 1793318460000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1793491200000,
+    "decision": 1793404860000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1793577600000,
+    "decision": 1793491260000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1793664000000,
+    "decision": 1793577660000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1793750400000,
+    "decision": 1793664060000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1793836800000,
+    "decision": 1793750460000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1793923200000,
+    "decision": 1793836860000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794009600000,
+    "decision": 1793923260000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794096000000,
+    "decision": 1794009660000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794182400000,
+    "decision": 1794096060000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794268800000,
+    "decision": 1794182460000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794355200000,
+    "decision": 1794268860000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794441600000,
+    "decision": 1794355260000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794528000000,
+    "decision": 1794441660000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794614400000,
+    "decision": 1794528060000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794700800000,
+    "decision": 1794614460000,
+    "shrunk": 439,
+    "diagonal": 439
+  },
+  {
+    "outcomeEnd": 1794787200000,
+    "decision": 1794700860000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1794873600000,
+    "decision": 1794787260000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1794960000000,
+    "decision": 1794873660000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795046400000,
+    "decision": 1794960060000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795132800000,
+    "decision": 1795046460000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795219200000,
+    "decision": 1795132860000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795305600000,
+    "decision": 1795219260000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795392000000,
+    "decision": 1795305660000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795478400000,
+    "decision": 1795392060000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795564800000,
+    "decision": 1795478460000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795651200000,
+    "decision": 1795564860000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795737600000,
+    "decision": 1795651260000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795824000000,
+    "decision": 1795737660000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795910400000,
+    "decision": 1795824060000,
+    "shrunk": 385,
+    "diagonal": 385
+  },
+  {
+    "outcomeEnd": 1795996800000,
+    "decision": 1795910460000,
+    "shrunk": 385,
+    "diagonal": 385
+  }
+]
