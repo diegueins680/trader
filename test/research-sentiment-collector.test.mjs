@@ -59,6 +59,9 @@ def fetch(url, params):
             {"date": "2026-12-01", "realtime_start": "2026-12-02", "value": "4.10"},
             {"date": "2026-12-01", "realtime_start": "2026-12-09", "value": "4.12"},
             {"date": "2026-12-02", "realtime_start": "2026-12-03", "value": "."},
+            {"date": "2026-12-08", "realtime_start": "2026-12-09", "value": "4.20"},
+            {"date": "2026-12-01", "realtime_start": "2026-12-15", "value": "4.11"},
+            {"date": "2026-12-08", "realtime_start": "2026-12-16", "value": "4.21"},
         ]}
     raise AssertionError(url)
 
@@ -89,7 +92,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # FRED: each vintage is its own release, available the day after it was published.
     fred = sorted((r.revision, r.value, r.timestamp - alt._timestamp_ms(r.revision)) for r in by("fred") if r.metric == "dgs10")
-    assert fred == [("2026-12-02", 4.10, cs.DAY_MS), ("2026-12-09", 4.12, cs.DAY_MS)], fred
+    # A later correction of an older date is not stored (it would become the panel's level);
+    # a revision of the newest date is.
+    assert fred == [("2026-12-02", 4.10, cs.DAY_MS), ("2026-12-09", 4.12, cs.DAY_MS), ("2026-12-09", 4.20, cs.DAY_MS),
+                    ("2026-12-16", 4.21, cs.DAY_MS)], fred
+    levels = [r.value for r in sorted((r for r in by("fred") if r.metric == "dgs10"), key=lambda r: (r.timestamp, r.eventTime))]
+    assert levels[-1] == 4.21 and 4.11 not in levels
 
     # Only DVOL is symbol-scoped: a BTC panel keeps every global source and drops ETH's index.
     scoped = alt._eligible_panel_observations(rows, last_close=NOW + 30 * cs.DAY_MS, symbol="BTCUSDT", base_symbol="BTC")

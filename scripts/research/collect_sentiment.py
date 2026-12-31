@@ -352,13 +352,25 @@ def collect_gdelt(
 
 
 def parse_fred(payload: Any, series: str, now_ms: int) -> list[alt.Observation]:
-    out = []
+    """One row per release that moves the series forward.
+
+    Panels take the most recently available row of a metric as its level. A
+    vintage that corrects a date older than the newest date already released
+    would then replace the current level with an old one, so such corrections
+    are not stored; a revision of the newest date is.
+    """
+    parsed = []
     for row in payload.get("observations", []):
         value = _number(row.get("value"))  # "." marks a missing observation
         if value is None:
             continue
-        event = alt._timestamp_ms(row["date"])
-        vintage = alt._timestamp_ms(row["realtime_start"])
+        parsed.append((alt._timestamp_ms(row["realtime_start"]), alt._timestamp_ms(row["date"]), value, row))
+    out = []
+    newest_event = -1
+    for vintage, event, value, row in sorted(parsed, key=lambda item: item[:2]):
+        if event < newest_event:
+            continue
+        newest_event = event
         out.append(
             _observation(
                 source="fred",
